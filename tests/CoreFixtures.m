@@ -389,6 +389,129 @@ static void WorkspaceFixtures(NSURL *root) {
   WorkspaceObserverFixture(root);
 }
 
+
+static void DraftCloudFixtures(NSURL *root) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  CHECK([fm createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil]);
+  LBMdStore *store = [[LBMdStore alloc] initWithLocalFolderURL:root error:nil];
+  NSString *repo = LBStore.repo.lowercaseString;
+  NSString *note = @"CloudFixture";
+  CHECK(store != nil);
+  CHECK([[store cloudDraftSnapshot:note root:root repository:repo trackedFiles:nil][@"state"] isEqual:@"missing"]);
+
+  NSData *(^bytes)(NSString *) = ^NSData *(NSString *text) { return [text dataUsingEncoding:NSUTF8StringEncoding]; };
+  NSDictionary *(^package)(NSString *) = ^NSDictionary *(NSString *body) {
+    return @{
+      @"index.md":bytes([LBMdStore serializeFrontmatter:@{@"id":note, @"title":@"Draft", @"publish":@NO}
+                                                body:[body stringByAppendingString:@"\n![attachment](/assets/CloudFixture/test.txt)"]]),
+      @"assets/test.txt":bytes(@"local attachment"),
+    };
+  };
+  NSDictionary *first = package(@"Cloud first");
+  CHECK([store installCloudDraft:first noteID:note expected:@"missing" root:root repository:repo]);
+  CHECK([[store loadArticle:note][@"markdown"] containsString:@"Cloud first"]);
+  CHECK([[NSData dataWithContentsOfURL:[store readOnlyAssetURLForNote:note filename:@"test.txt"]] isEqual:first[@"assets/test.txt"]]);
+  NSDictionary *snapshot = [store cloudDraftSnapshot:note root:root repository:repo trackedFiles:nil];
+  CHECK([snapshot[@"digest"] isEqual:LBDraftCloudFilesDigest(first)]);
+
+  NSDictionary *next = package(@"Cloud next");
+  CHECK(![store installCloudDraft:next noteID:note expected:@"stale digest" root:root repository:repo]);
+  CHECK([[store loadArticle:note][@"markdown"] containsString:@"Cloud first"]);
+  CHECK([store installCloudDraft:next noteID:note expected:snapshot[@"digest"] root:root repository:repo]);
+  CHECK([[store loadArticle:note][@"markdown"] containsString:@"Cloud next"]);
+  CHECK([store readOnlyAssetURLForNote:note filename:@"test.txt"] != nil);
+
+  CHECK([[store cloudDraftSnapshot:note root:root repository:repo trackedFiles:@{@"CloudFixture.md":@{}}][@"state"] isEqual:@"held"]);
+  CHECK([store stagePublishArticle:note error:nil]);
+  CHECK([[store cloudDraftSnapshot:note root:root repository:repo trackedFiles:nil][@"state"] isEqual:@"held"]);
+  CHECK(![store installCloudDraft:nil noteID:note expected:LBDraftCloudFilesDigest(next) root:root repository:repo]);
+  CHECK([[store loadArticle:note][@"publish"] boolValue]);
+}
+
+@interface LBDraftCloud (FolderFixture)
+- (instancetype)initWithStore:(LBMdStore *)store defaults:(NSUserDefaults *)defaults;
+@end
+
+static void RunFolderSync(LBDraftCloud *cloud) {
+  __block BOOL finished = NO;
+  [cloud requestSyncWithCompletion:^(BOOL success) { finished = YES; }];
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (!finished && deadline.timeIntervalSinceNow > 0) {
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  CHECK(finished);
+}
+
+static void DraftFolderFixtures(NSURL *temporary) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSURL *leftRoot = [temporary URLByAppendingPathComponent:@"LeftPosts" isDirectory:YES];
+  NSURL *rightRoot = [temporary URLByAppendingPathComponent:@"RightPosts" isDirectory:YES];
+  NSURL *shared = [temporary URLByAppendingPathComponent:@"SharedDrafts" isDirectory:YES];
+  NSURL *secondFolder = [temporary URLByAppendingPathComponent:@"NewSharedDrafts" isDirectory:YES];
+  for (NSURL *folder in @[leftRoot, rightRoot, shared, secondFolder]) {
+    CHECK([fm createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil]);
+  }
+  LBMdStore *leftStore = [[LBMdStore alloc] initWithLocalFolderURL:leftRoot error:nil];
+  LBMdStore *rightStore = [[LBMdStore alloc] initWithLocalFolderURL:rightRoot error:nil];
+  NSString *leftSuite = [@"longBlog.folder-test." stringByAppendingString:NSUUID.UUID.UUIDString];
+  NSString *rightSuite = [@"longBlog.folder-test." stringByAppendingString:NSUUID.UUID.UUIDString];
+  NSUserDefaults *leftPrefs = [[NSUserDefaults alloc] initWithSuiteName:leftSuite];
+  NSUserDefaults *rightPrefs = [[NSUserDefaults alloc] initWithSuiteName:rightSuite];
+  @try {
+    LBDraftCloud *left = [[LBDraftCloud alloc] initWithStore:leftStore defaults:leftPrefs];
+    [left startWithLocalQueue:dispatch_get_main_queue() allowed:^BOOL{ return YES; }];
+    CHECK(!left.enabled && !left.folderName);
+    CHECK(![left selectFolder:leftRoot error:nil]);
+    NSString *note = @"FixtureSharedDraft";
+    CHECK([leftStore saveArticleWithId:note title:@"Telephone" markdown:@"initial draft" summary:nil publish:NO tags:nil error:nil]);
+    NSURL *asset = [[leftStore assetsFolderForNote:note] URLByAppendingPathComponent:@"attachment.txt"];
+    CHECK([@"attachment" writeToURL:asset atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([left selectFolder:shared error:nil]);
+    RunFolderSync(left);
+    RunFolderSync(left);
+    CHECK(left.enabled && [left.folderName isEqual:@"SharedDrafts"] && left.lastSync);
+
+    LBDraftCloud *right = [[LBDraftCloud alloc] initWithStore:rightStore defaults:rightPrefs];
+    [right startWithLocalQueue:dispatch_get_main_queue() allowed:^BOOL{ return YES; }];
+    CHECK([right selectFolder:shared error:nil]);
+    RunFolderSync(right);
+    CHECK([[rightStore loadArticle:note][@"markdown"] containsString:@"initial draft"]);
+    CHECK([rightStore readOnlyAssetURLForNote:note filename:@"attachment.txt"] != nil);
+
+    // Re-create the service with the saved bookmark, then edit from both ends.
+    right = [[LBDraftCloud alloc] initWithStore:rightStore defaults:rightPrefs];
+    [right startWithLocalQueue:dispatch_get_main_queue() allowed:^BOOL{ return YES; }];
+    CHECK(right.enabled && [right.folderName isEqual:@"SharedDrafts"]);
+    CHECK([leftStore saveArticleWithId:note title:@"Telephone" markdown:@"left edit" summary:nil publish:NO tags:nil error:nil]);
+    CHECK([rightStore saveArticleWithId:note title:@"Desktop" markdown:@"right edit" summary:nil publish:NO tags:nil error:nil]);
+    RunFolderSync(left);
+    RunFolderSync(right);
+    CHECK([[rightStore loadArticle:note][@"markdown"] containsString:@"right edit"]);
+    BOOL foundConflict = NO;
+    for (NSDictionary *row in [rightStore listArticles]) {
+      if ([row[@"title"] containsString:@"iCloud 冲突副本"]) {
+        foundConflict = [[rightStore loadArticle:row[@"id"]][@"markdown"] containsString:@"left edit"];
+      }
+    }
+    CHECK(foundConflict);
+
+    // Deleting a local mirror and then choosing a different folder must not
+    // propagate a deletion based on the previous folder's sync receipt.
+    CHECK([right selectFolder:secondFolder error:nil]);
+    RunFolderSync(right);
+    CHECK([leftStore deleteArticleWithId:note error:nil]);
+    CHECK([left selectFolder:secondFolder error:nil]);
+    RunFolderSync(left);
+    CHECK([[leftStore loadArticle:note][@"markdown"] containsString:@"right edit"]);
+    left.enabled = NO;
+    RunFolderSync(left);
+    CHECK(!left.enabled);
+  } @finally {
+    [leftPrefs removePersistentDomainForName:leftSuite];
+    [rightPrefs removePersistentDomainForName:rightSuite];
+  }
+}
+
 int main(void) {
   @autoreleasepool {
     NSURL *temporary = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:[@"longblog-core-fixtures-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
@@ -397,6 +520,8 @@ int main(void) {
       QuietCredentialFixtures(); DashboardFixture(); EnvFixtures(); FrontmatterFixtures(); PureBoundaryFixtures();
       WorkspaceFixtures([temporary URLByAppendingPathComponent:@"Posts" isDirectory:YES]);
       MemoCacheFixtures(temporary);
+      DraftCloudFixtures([temporary URLByAppendingPathComponent:@"iCloud-Posts" isDirectory:YES]);
+      DraftFolderFixtures(temporary);
       printf("CoreFixtures: %lu assertions passed (offline; temporary workspace only).\n", (unsigned long)checks);
     } @catch (NSException *exception) {
       fprintf(stderr, "CoreFixtures raised %s: %s\n", exception.name.UTF8String, exception.reason.UTF8String);

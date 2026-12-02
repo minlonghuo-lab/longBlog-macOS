@@ -9,6 +9,8 @@ struct ConnectionSettingsView: View {
     @State private var values: [String: String] = [:]
     @State private var baseline: [String: String] = [:]
     @State private var loadedSettings = false
+    @State private var showingDraftCloud = false
+    @State private var draftCloudStatus = LBDraftCloud.shared.statusTitle
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.dark.rawValue
     @AppStorage(MenuBarController.storageKey) private var menuBarEnabled = true
 
@@ -22,7 +24,7 @@ struct ConnectionSettingsView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("服务与连接设置").font(.system(size: 19, weight: .bold))
+                    Text("个人设置").font(.system(size: 19, weight: .bold))
                     Text("公开地址写入偏好设置；访问令牌仅保存在 macOS Keychain")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.blogMuted)
@@ -40,6 +42,19 @@ struct ConnectionSettingsView: View {
             HairlineDivider()
 
             Form {
+                Section {
+                    Button { showingDraftCloud = true } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "icloud").foregroundStyle(Color.blogPeach)
+                            Text("iCloud 同步")
+                            Spacer()
+                            Text(draftCloudStatus).foregroundStyle(Color.blogMuted)
+                            Image(systemName: "chevron.right").foregroundStyle(Color.blogMuted).font(.caption)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Section("站点与证书监控") {
                     TextField("站点 HTTPS URL", text: field("site"))
                     TextField("证书监控域名（英文逗号分隔）", text: field("hosts"))
@@ -126,6 +141,10 @@ struct ConnectionSettingsView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
+            }
+            .sheet(isPresented: $showingDraftCloud) { DraftCloudSettingsView() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name(LBDraftCloudDidChange))) { _ in
+                draftCloudStatus = LBDraftCloud.shared.statusTitle
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)

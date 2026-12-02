@@ -2,6 +2,7 @@
 // Do not import iOS controllers, appearance helpers, or application delegates.
 #import "LB.h"
 #import "LBMdStore.h"
+#import "LBDraftCloud.h"
 #import "LBMarkdown.h"
 #import "LBMemos.h"
 #import "LBMemosCache.h"

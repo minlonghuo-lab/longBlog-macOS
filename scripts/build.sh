@@ -6,7 +6,7 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 ROOT="$PWD"
-BUILD="$ROOT/build"
+BUILD="${LONG_BLOG_BUILD_DIR:-$ROOT/build}"
 APP="$BUILD/longBlog.app"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 MIN_MACOS=14.0
@@ -43,7 +43,7 @@ done
 xcrun lipo -create "$BUILD/obj/arm64/longBlog" "$BUILD/obj/x86_64/longBlog" -output "$APP/Contents/MacOS/longBlog"
 # One architecture per call: Xcode 27 lipo rejects multiple -verify_arch values.
 for ARCH in arm64 x86_64; do xcrun lipo "$APP/Contents/MacOS/longBlog" -verify_arch "$ARCH"; done
-cp -R Resources/. "$APP/Contents/Resources/"
+COPYFILE_DISABLE=1 cp -R Resources/. "$APP/Contents/Resources/"
 python3 scripts/make_plist.py "$APP/Contents/Info.plist" "$VERSION" "$BUILD_NUMBER"
 if [[ -f Resources/AppIcon1024.png ]]; then
   ICONSET="$BUILD/AppIcon.iconset"
@@ -55,6 +55,8 @@ if [[ -f Resources/AppIcon1024.png ]]; then
   done
   iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 fi
+# This bundle is generated above. Finder metadata on copied resources cannot be signed.
+xattr -cr "$APP"
 codesign --force --sign "${CODE_SIGN_IDENTITY:--}" --timestamp=none "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 python3 scripts/check_bundle.py "$APP"

@@ -137,6 +137,7 @@ final class LongBlogAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             AppAppearance.apply()
         }
         _ = AppModel.shared // installs the single menu-command router
+        if !args.contains("--smoke-test") { LBStartDraftCloud() }
         showWorkspace()
         menuBar.setupIfEnabled()
 
@@ -366,6 +367,12 @@ final class LongBlogAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func windowDidResignKey(_ notification: Notification) {
         AppModel.shared.inbox.workspaceFocusChanged(false)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if !ProcessInfo.processInfo.arguments.contains("--smoke-test") {
+            LBDraftCloud.shared.setForeground(true)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
