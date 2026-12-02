@@ -5,3 +5,5 @@ FOUNDATION_EXPORT NSDictionary<NSString *, id> *LBUIConnectionSettings(void);
 FOUNDATION_EXPORT void LBUIRequest(NSString *operation, NSDictionary<NSString *, id> *arguments,
     void (^completion)(NSDictionary<NSString *, id> * _Nullable result, NSError * _Nullable error));
 NS_ASSUME_NONNULL_END
+
+FOUNDATION_EXPORT void LBStartDraftCloud(void);

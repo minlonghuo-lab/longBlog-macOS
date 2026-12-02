@@ -657,8 +657,15 @@ struct PostDraft: Equatable {
 @MainActor final class PostsModel: ServiceModel {
     @Published var articles: [DataRow] = []
     @Published var staged: [[String: Any]] = []
-    @Published var draft = PostDraft()
-    @Published var editing = false
+    @Published var draft = PostDraft() {
+        didSet { if oldValue.id != draft.id { updateDraftCloudProtection() } }
+    }
+    @Published var editing = false {
+        didSet { updateDraftCloudProtection() }
+    }
+    private func updateDraftCloudProtection() {
+        LBDraftCloud.shared.protectDraft(editing ? draft.id : nil, forEditor: self)
+    }
     @Published var splitPreview = UserDefaults.standard.object(forKey: "lb.editor.split") as? Bool ?? true {
         didSet { UserDefaults.standard.set(splitPreview, forKey: "lb.editor.split") }
     }
@@ -668,6 +675,20 @@ struct PostDraft: Equatable {
     @Published var loaded = false
     @Published var frozenReview: [[String: Any]] = []
     @Published var commitMessage = "Update articles from longBlog macOS"
+    private var cloudObserver: NSObjectProtocol?
+    override init() {
+        super.init()
+        cloudObserver = NotificationCenter.default.addObserver(forName: Notification.Name(LBDraftCloudImportedDrafts),
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.loaded else { return }
+                self.whenIdle { [weak self] in
+                    self?.refresh(cloudChanged: true)
+                }
+            }
+        }
+    }
+
     var nextCheck = Date.distantPast
     var checkID = UUID()
     func checkForChanges() {
@@ -729,12 +750,16 @@ struct PostDraft: Equatable {
             self.refresh(autoSelectFirst: AppModel.shared.section == .posts)
         }
     }
-    func refresh(autoSelectFirst: Bool = false) {
+    func refresh(autoSelectFirst: Bool = false, cloudChanged: Bool = false) {
         run("list", "posts.list") {
             self.articles = rows($0["rows"])
             self.staged = $0["staged"] as? [[String: Any]] ?? []
             self.folder = $0["folder"] as? String ?? "Posts"
             self.loaded = true
+            if cloudChanged && !self.isDirty && !self.editing && !self.draft.id.isEmpty {
+                if self.articles.contains(where: { $0.id == self.draft.id }) { self.reloadCurrent() }
+                else { self.resetBuffer() }
+            }
             if (autoSelectFirst || AppModel.shared.section == .posts), self.draft.id.isEmpty, !self.editing, let first = self.filtered.first {
                 self.select(first)
             }
@@ -809,7 +834,7 @@ struct PostDraft: Equatable {
             return
         }
         let targetID = row.id
-        AppModel.shared.confirm("永久删除草稿？", "将删除「\(row.text("title").isEmpty ? "未命名文章" : row.text("title"))」及其文章目录与附件。此操作不可撤销。", button: "删除草稿", destructive: true) {
+        AppModel.shared.confirm("永久删除草稿？", "将删除「\(row.text("title").isEmpty ? "未命名文章" : row.text("title"))」及其文章目录与附件。已同步的草稿也会在其他设备上移除。此操作不可撤销。", button: "删除草稿", destructive: true) {
             self.run("delete", "posts.delete", ["id": targetID], success: "草稿已删除。") { _ in
                 if self.draft.id == targetID { self.resetBuffer() }
                 self.refresh(autoSelectFirst: self.draft.id.isEmpty)

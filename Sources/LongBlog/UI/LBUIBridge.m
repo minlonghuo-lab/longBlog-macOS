@@ -1,3 +1,4 @@
+#import "LBDraftCloud.h"
 #import "LBUIBridge.h"
 #import "LB.h"
 #import "LBMdStore.h"
@@ -14,6 +15,9 @@ static dispatch_queue_t ArticleQueue(void) {
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("com.longblog.mac.ui.article-io", DISPATCH_QUEUE_SERIAL); });
     return q;
+}
+void LBStartDraftCloud(void) {
+    [LBDraftCloud.shared startWithLocalQueue:ArticleQueue() allowed:^{ return YES; }];
 }
 static dispatch_queue_t KeychainQueue(void) {
     static dispatch_queue_t q; static dispatch_once_t once;
