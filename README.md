@@ -2,9 +2,9 @@
 
 [![Build macOS DMG](https://github.com/minlonghuo-lab/longBlog-macOS/actions/workflows/macos.yml/badge.svg)](https://github.com/minlonghuo-lab/longBlog-macOS/actions/workflows/macos.yml)
 
-面向 longBlog 维护者的**原生 macOS 客户端**。不是把网页管理后台套壳，也不是放大的 iPhone 界面：采用 **SwiftUI + AppKit** 重建桌面交互，并以 **Objective-C** 保留 iOS 客户端经过迭代的业务逻辑。
+面向 longBlog 站点维护者的原生 macOS 客户端。使用 GitHub 登录后，可在 Mac 上管理文章、终端留言、公开说说与站点配置。
 
-> **0.2.0 预览版**：最低 macOS 14（macOS 26+ 自动启用原生 Liquid Glass 动态液态玻璃材质与原生 `NavigationSplitView` 悬浮侧栏，macOS 14–15 自动回退暖棕半透明材质）；Apple Silicon / Intel 通用 DMG。编译、原生 fixture 和窗口启动由 GitHub Actions 与本地套件验证；安装包当前为 ad-hoc 签名，未包含 Developer ID 签名或 Apple 公证。
+当前构建版本为 **0.2.4**，支持 macOS 14 及以上，提供 Apple Silicon / Intel 通用 DMG。macOS 26 及以上使用系统 Liquid Glass 控件，较早版本沿用系统控件和半透明材质。安装包采用 ad-hoc 签名。
 
 - [安装包与预览版](https://github.com/minlonghuo-lab/longBlog-macOS/releases)
 - [Actions 构建及产物](https://github.com/minlonghuo-lab/longBlog-macOS/actions/workflows/macos.yml)
@@ -13,32 +13,27 @@
 
 打开下载的 DMG，将 `longBlog.app` 拖入「应用程序」，然后从「应用程序」启动。首次使用点击「使用 GitHub 登录」。同一站长账号关联文章、站点配置、留言与说说。
 
-## 界面与技术路线
+## 实际界面
 
-参考用户提供的 [macOS 设计方案](docs/design/README.md)，选定方案一：暖棕底色、暖桃强调、原生液态玻璃/半透明控制层 + 实底高对比阅读与卡片层、可平滑收起的原生侧边栏、列表/详情/预览三栏工作台及卡片仪表盘。设计稿保存于 `docs/design/`；其中截图是**参考稿**，示例统计不会硬编码成在线状态。
+以下截图由当前 SwiftUI / AppKit 客户端渲染，使用演示内容。
 
-![界面设计参考，非实际运行截图](docs/design/images/scheme1-glass-dashboard.png)
+![macOS 仪表盘，显示公开文章和说说计数、终端留言、友链与部署状态](docs/screenshots/dashboard.png)
 
-选择混合语言，而不是完全重写或 Catalyst：
+![macOS 说说工作区，使用原生分段控件切换公开列表和归档](docs/screenshots/memos.png)
 
-| 层 | 技术 | 理由 |
-| --- | --- | --- |
-| 窗口、导航、工具栏、表单、菜单栏 | SwiftUI + AppKit (`NSHostingController` / `NavigationSplitView`) | 原生 Mac 统一透明顶栏（去除顶部悬停发亮条）、AppKit 隔离容器 + GPU `CATransition` 无闪切页、丝滑侧栏收起、菜单栏快捷面板与右上角 `?` 快捷键指南 |
-| 交互控件与材质分层 | macOS 26+ 原生 Liquid Glass + macOS 14–15 暖色回退 | 顶栏、暖桃/暖灰原生玻璃按钮（`.glassProminent` / `.glass`）、同心圆角可按住拖动分段胶囊、暖棕胶囊搜索框与全站交互小手光标；正文、编辑器、行号栏、缩略图与卡片保持实底 |
-| 文章、GitHub、dotenv、Memos、留言 | Objective-C + Foundation | 复用原有协议、本地优先缓存与事务防护，通过统一管理网关访问服务，登录会话保存在 macOS 钥匙串 |
-| 编辑器与离线阅读器 | AppKit `NSTextView` + 常驻复用 `WKWebView` | 行号标尺严格裁切、增量语法高亮；阅读器首帧同步注入主题、零白闪切换、离线渲染 Markdown/KaTeX/Mermaid |
-| AI 写作辅助 | Swift concurrency + URLSession | 流式预览、取消、超时和大小上限；手动核对后应用 |
-| 打包 | Apple clang / swiftc / lipo / hdiutil | 不依赖第三方工程生成器，直接产出 `arm64 + x86_64` 通用 `.app` 与 DMG |
+[历史设计稿](docs/design/README.md)
+
+窗口、菜单栏和分段控件使用 SwiftUI / AppKit。Objective-C 业务层通过统一管理网关访问文章、说说和留言服务。文章编辑器使用 `NSTextView`，阅读器在 `WKWebView` 内离线渲染 Markdown、数学公式、Mermaid 和提示块。
 
 ## 五个工作区与核心能力
 
 ### 仪表盘
 
-文章、公开说说、留言和友链汇总；读取最近提交、线上构建、说说镜像心跳与 HTTPS 证书有效期。支持本地快照秒开与后台静默刷新，保存连接设置后自动重拉；缺少配置或请求失败时如实显示未配置/错误，不把示例数字当实时数据。
+从站点 RSS 统计已公开发布的文章，汇总公开说说、终端留言和友链，同时显示最新提交、线上构建与 HTTPS 证书状态。
 
 ### 留言
 
-longBlog 终端留言会话、消息及回复、未读状态和归档浏览。「进行中 / 归档记录」支持双列表内存缓存与平滑切页；回复发送前均经显式确认。
+侧栏数字显示进行中的会话数。近期会话及消息会缓存到本机，再次打开时先显示缓存并增量同步。聊天右上角的信封可查看访客是否填写邮箱，回复发送前需要确认。
 
 ### 文章
 
@@ -46,18 +41,18 @@ longBlog 终端留言会话、消息及回复、未读状态和归档浏览。�
 
 - 复用 `LBMdStore`：按篇目录、附件映射、同步基线和未决事务。
 - 暂存发布/下架后集中审阅，一次原子提交多个变化；Git ref 更新为 `force:false`。
-- **安全删除边界**：仅本地草稿（且不在待提交队列中）允许二次确认后删除并清理文章目录与附件；已发布文章必须先「暂存下架」并提交到远端转为草稿后才可删除。
+- **安全删除边界**：仅本地草稿（且不在待提交队列中）允许确认后直接在本机删除并清理文章目录与附件；已发布文章必须先「暂存下架」并提交到远端转为草稿后才可删除。
 - 冲突、账号/仓库变更和结果不明时保留恢复信息，不强推、不自动重放发布。
 - 实际内容快照决定脏状态，切换阅读/编辑/分栏预览或移动光标不误标为未保存。
-- 阅读器常驻复用同一文档，支持「暖纸 / 深色 / 自动」纸色即时切换，切篇与切板块零白闪。
+- 阅读器常驻复用同一文档，支持「暖纸 / 深色 / 自动」纸色即时切换，切篇与切板块复用阅读器。
 
 默认本地目录位于独立 Application Support 路径，也可选择外部文件夹（如 iCloud `longNotes`）。首次同步前请备份；客户端操作会真正修改所选目录与已配置的远端内容仓库。
 
 ### 说说
 
-复用 **legacy Memos REST** 身份验证、时间线/已归档切换、编辑、可见性、置顶/归档/恢复与永久删除及资源接口。私有缓存按账号隔离：
+「公开」和「已归档」两栏均只显示公开说说。编辑器可设置可见性，保存为登录可见或仅自己可见后，记录会从公开列表移除。登录与账号隔离由管理网关及本机缓存实现。
 
-- **全量附件本地预取与多媒体预览**：同步列表后在后台下载附件原件，单个文件上限为 32 MiB，超限或空间不足时会报告缓存失败。时间线卡片展示本地降采样实底缩略图（图片、视频首帧、PDF 首页），详情区提供实底视觉画廊与缓存进度，点击可在内置玻璃浮层中缩放看图、多图切换、播放音视频或使用 Quick Look 预览文档。
+- **附件本地预取与多媒体预览**：同步列表后在后台下载附件原件，单个文件上限为 32 MiB，超限或空间不足时会报告缓存失败。时间线卡片展示本地降采样实底缩略图（图片、视频首帧、PDF 首页），详情区提供附件画廊，点击可在内置玻璃浮层中缩放看图、多图切换、播放音视频或使用 Quick Look 预览文档。图片菜单提供保存、发送和复制。
 - **两段式安全删除**：「时间线」说说先归档，「已归档」说说支持二次确认后从服务端永久删除并清理本地缓存。
 - 支持范围以实现的 `/api/v1/user/me`、`/api/v1/memo`、数字 ID、`rowStatus` 和 `resourceList` 为准。
 
@@ -71,6 +66,8 @@ longBlog 终端留言会话、消息及回复、未读状态和归档浏览。�
 - **快捷键指南（`⌘/`）、状态坞与菜单栏快捷面板**：点击右上角 `?` 或按 `⌘/` 打开分类快捷键指南；左侧底部状态坞集成仓库状态、连接设置与深浅色切换；窗口支持自由缩放及 `⌃⌘Z` / 双击标题栏铺满屏幕（保留菜单栏与程序坞）；菜单栏面板支持查看未读留言与待提交计数或快速新建草稿。
 
 具体已实现路径与移植差异见 [UI 移植记录](docs/UI-PORT.md)、[业务层移植记录](docs/CORE-PORT.md)、[阅读器边界](docs/READER-PORT.md)。
+
+首次拉取文章和说说时显示百分比。断网或重启后复用已落盘的文件和附件，未完成的单个文件会重新请求。之后按变化更新内容。
 
 ## 快捷键
 
@@ -87,7 +84,7 @@ longBlog 终端留言会话、消息及回复、未读状态和归档浏览。�
 | `⌘F` | 搜索当前列表（编辑器内为文内查找） |
 | `⌘R` | 刷新当前工作区 |
 | `⌘1`–`⌘5` | 切换工作区 |
-| `⌘,` | 连接设置 |
+| `⌘,` | 个人设置 |
 
 编辑器格式：`⌘B` 粗体、`⌘I` 斜体、`⌘⇧X` 删除线、`⌘⇧C` 行内代码、`⌘K` 链接、`⌘⇧I` 图片、`⌘⌥1–3` 标题、`⌘'` 引用、`⌘⇧8/7/9` 无序/有序/任务列表、`⌘⇧K` 代码块、`⌘⌥T` 表格、`⌘⌥M` 公式。截图可直接粘贴，文件可拖入编辑器作为附件。
 
@@ -118,7 +115,7 @@ bash scripts/test_reader.sh
 open build/longBlog.app
 ```
 
-`scripts/build.sh` 会自动执行双架构编译、`CoreFixtures`（180 项业务与缓存断言）、`EditorFixtures`（5 万字语法高亮基准）与 `AIEndpointFixtures`（19 项离线边界校验），并输出 `build/longBlog-0.2.0-universal.dmg` 与 `build/SHA256SUMS.txt`。可设置非秘密参数 `VERSION`、`GITHUB_RUN_NUMBER`；构建无需任何后端 Token、签名证书或 Apple ID。
+`scripts/build.sh` 会自动执行双架构编译、`CoreFixtures`（业务与缓存断言）、`EditorFixtures`（5 万字语法高亮基准）与 `AIEndpointFixtures`（19 项离线边界校验），并输出 `build/longBlog-0.2.4-universal.dmg` 与 `build/SHA256SUMS.txt`。可设置非秘密参数 `VERSION`、`GITHUB_RUN_NUMBER`；构建无需任何后端 Token、签名证书或 Apple ID。
 
 ## 安全与验收边界
 
@@ -133,7 +130,7 @@ open build/longBlog.app
 
 见 [NOTICE.md](NOTICE.md)。保留上游权利与第三方阅读器/字体许可，不擅自给没有统一许可证的上游代码换许可证。
 
-### iCloud Drive 草稿同步
+## iCloud Drive 草稿同步
 
 先在 iCloud Drive 创建一个专用文件夹，例如「longBlog 草稿」。在 iPhone 和 Mac 分别进入「个人设置 → iCloud 同步 → 选择文件夹」，从系统选择器选择同一个文件夹，并让两端使用同一个博客仓库。App 会记住各设备的文件夹授权。更换设备或授权失效时，重新选择原来的文件夹即可。
 
