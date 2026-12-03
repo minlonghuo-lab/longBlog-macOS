@@ -72,7 +72,7 @@ final class MenuBarController: NSObject {
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            if AppModel.shared.dashboard.data.isEmpty && !AppModel.shared.dashboard.busy {
+            if AppModel.shared.ownerSignedIn && AppModel.shared.dashboard.data.isEmpty && !AppModel.shared.dashboard.busy {
                 AppModel.shared.dashboard.openLocal()
             }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -127,6 +127,24 @@ struct MenuBarPanelView: View {
     }
 
     var body: some View {
+        if app.ownerSignedIn {
+            workspacePanel
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("longBlog").font(.headline)
+                Text("登录 GitHub 后可查看工作区。")
+                    .foregroundStyle(Color.blogMuted)
+                Button("前往登录") { openWorkspace { app.showingSettings = true } }
+                    .buttonStyle(BlogPrimaryButtonStyle(compact: true))
+            }
+            .padding(18)
+            .frame(width: 364, alignment: .leading)
+            .foregroundStyle(Color.blogText)
+            .background(Color.blogBackground)
+        }
+    }
+
+    private var workspacePanel: some View {
         VStack(alignment: .leading, spacing: 12) {
             // Header
             HStack(spacing: 8) {

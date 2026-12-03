@@ -46,7 +46,7 @@ struct CommandPaletteOverlay: View {
             PaletteItem(id: "nav.posts", command: "posts", title: "打开文章列表与工作台", subtitle: posts.loaded ? "共 \(posts.articles.count) 篇文章" : "管理本地草稿与已发布文章", symbol: WorkspaceSection.posts.symbol, shortcut: "⌘3", badge: posts.loaded ? "\(posts.articles.count)" : nil) {
                 app.navigate(.posts)
             },
-            PaletteItem(id: "nav.memos", command: "memos", title: "浏览说说时间线", subtitle: memos.loaded ? "已载入 \(memos.items.count) 条" : "查看与编辑 legacy Memos", symbol: WorkspaceSection.memos.symbol, shortcut: "⌘4", badge: nil) {
+            PaletteItem(id: "nav.memos", command: "memos", title: "浏览说说时间线", subtitle: memos.loaded ? "已载入 \(memos.items.count) 条" : "查看与编辑说说", symbol: WorkspaceSection.memos.symbol, shortcut: "⌘4", badge: nil) {
                 app.navigate(.memos)
             },
             PaletteItem(id: "nav.config", command: "site config", title: "编辑站点公开配置 (.env)", subtitle: config.isDirty ? "已修改 \(config.changedKeys.count) 项待提交" : "站点标题、导航、SEO 与友链", symbol: WorkspaceSection.configuration.symbol, shortcut: "⌘5", badge: config.isDirty ? "\(config.changedKeys.count)" : nil) {
@@ -63,7 +63,7 @@ struct CommandPaletteOverlay: View {
                 let next: AppAppearance = AppAppearance.current == .dark ? .light : .dark
                 AppAppearance.apply(next)
             },
-            PaletteItem(id: "cmd.settings", command: "settings", title: "打开服务与连接设置", subtitle: "配置站点 URL、GitHub、留言、Memos 与本地目录", symbol: "gearshape", shortcut: "⌘,", badge: nil) {
+            PaletteItem(id: "cmd.settings", command: "settings", title: "打开个人设置", subtitle: "登录 GitHub、管理 iCloud 同步与工作区", symbol: "gearshape", shortcut: "⌘,", badge: nil) {
                 app.showingSettings = true
             }
         ]

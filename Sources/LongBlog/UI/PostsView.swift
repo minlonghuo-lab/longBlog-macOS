@@ -8,6 +8,14 @@ struct PostsWorkspace: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let progress = model.transferProgress, progress["initial"] as? Bool == true,
+               let total = progress["total"] as? Int, total > 0, let phase = progress["phase"] as? String {
+                let completed = progress["completed"] as? Int ?? 0
+                WorkspaceTransferProgress(title: "\(phase) · \(completed * 100 / total)%", completed: completed, total: total)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 8)
+                HairlineDivider()
+            }
             if !model.staged.isEmpty {
                 stagingBar
                 HairlineDivider()
@@ -108,7 +116,7 @@ private struct PostListColumn: View {
                     EmptyWorkspace(
                         symbol: "doc.text",
                         title: model.search.isEmpty ? "暂无文章" : "没有匹配的文章",
-                        detail: model.search.isEmpty ? "新建本地文章，或在连接设置配置 GitHub 后同步。" : "换个关键词或切换筛选状态试试。",
+                        detail: model.search.isEmpty ? "新建本地文章，或使用 GitHub 账号同步。" : "换个关键词或切换筛选状态试试。",
                         settings: !model.loaded && !model.errors.isEmpty
                     )
                     .id("empty-\(model.filter)")

@@ -22,7 +22,8 @@ final class ReaderResources: NSObject, WKURLSchemeHandler {
         "MacReader/index.html": "text/html", "MacReader/reader.css": "text/css",
         "MacReader/reader.js": "text/javascript", "Reader/reader-mermaid.js": "text/javascript",
         "Reader/vendor/marked.umd.js": "text/javascript", "Reader/vendor/katex.min.js": "text/javascript",
-        "Reader/vendor/mermaid.min.js": "text/javascript", "Reader/vendor/katex.min.css": "text/css"
+        "Reader/vendor/mermaid.min.js": "text/javascript", "Reader/vendor/katex.min.css": "text/css",
+        "Reader/vendor/site-fonts/boxicons-subset.woff": "font/woff"
     ]
     private static let imageMIMEs = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
                                      "gif": "image/gif", "webp": "image/webp"]

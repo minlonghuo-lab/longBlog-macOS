@@ -10,8 +10,8 @@ BUILD="${LONG_BLOG_BUILD_DIR:-$ROOT/build}"
 APP="$BUILD/longBlog.app"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 MIN_MACOS=14.0
-VERSION="${VERSION:-0.2.2}"
-BUILD_NUMBER="${GITHUB_RUN_NUMBER:-3}"
+VERSION="${VERSION:-0.2.4}"
+BUILD_NUMBER="${GITHUB_RUN_NUMBER:-5}"
 BRIDGE="$ROOT/Sources/LongBlog/Core/LongBlog-Bridging-Header.h"
 # Delete only this script's disposable build products, never user documents.
 rm -rf "$BUILD/obj" "$APP" "$BUILD/dmg-root"
@@ -36,7 +36,7 @@ for ARCH in arm64 x86_64; do
     -sdk "$SDK" -target "$ARCH-apple-macos$MIN_MACOS" \
     -import-objc-header "$BRIDGE" -I "$ROOT/Sources/LongBlog/Core" \
     "${SOURCES[@]}" "${OBJECTS[@]}" \
-    -framework AVKit -framework AVFoundation -framework Quartz -framework SwiftUI -framework AppKit -framework Foundation -framework Security -framework LocalAuthentication \
+    -framework AVKit -framework AVFoundation -framework Quartz -framework SwiftUI -framework AppKit -framework Foundation -framework Security -framework LocalAuthentication -framework AuthenticationServices \
     -framework WebKit -framework UniformTypeIdentifiers -framework UserNotifications \
     -o "$BUILD/obj/$ARCH/longBlog"
 done
@@ -66,10 +66,16 @@ if [[ -f tests/CoreFixtures.m ]]; then
   for OBJECT in "$BUILD/obj/$NATIVE_ARCH/"*.o; do FIXTURE_OBJECTS+=("$OBJECT"); done
   xcrun clang -arch "$NATIVE_ARCH" -isysroot "$SDK" -mmacosx-version-min="$MIN_MACOS" \
     -fobjc-arc -fmodules -I Sources/LongBlog/Core tests/CoreFixtures.m "${FIXTURE_OBJECTS[@]}" \
-    -framework AppKit -framework Foundation -framework Security -framework LocalAuthentication -framework UserNotifications -framework UniformTypeIdentifiers \
+    -framework AppKit -framework Foundation -framework Security -framework LocalAuthentication -framework AuthenticationServices -framework UserNotifications -framework UniformTypeIdentifiers \
     -o "$BUILD/CoreFixtures"
   "$BUILD/CoreFixtures"
 fi
+NATIVE_ARCH="$(uname -m)"
+xcrun clang -arch "$NATIVE_ARCH" -isysroot "$SDK" -mmacosx-version-min="$MIN_MACOS" \
+  -fobjc-arc -fmodules -I Sources/LongBlog/Core tests/AuthCoreFixtures.m "$BUILD/obj/$NATIVE_ARCH/LBAuth.m.o" \
+  -framework AppKit -framework Foundation -framework Security -framework AuthenticationServices \
+  -o "$BUILD/AuthCoreFixtures"
+"$BUILD/AuthCoreFixtures"
 xcrun swiftc -swift-version 5 -parse-as-library -sdk "$SDK" Sources/LongBlog/AI/AIWritingService.swift \
   tests/AIEndpointFixtures.swift -o "$BUILD/AIEndpointFixtures"
 xcrun swiftc -swift-version 5 -parse-as-library -sdk "$SDK" Sources/LongBlog/Editor/MarkdownTextView.swift \

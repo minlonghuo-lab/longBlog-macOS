@@ -85,6 +85,31 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
+struct WorkspaceTransferProgress: View {
+    let title: String
+    var completed = 0
+    var total = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer(minLength: 8)
+                if total > 0 { Text("\(min(completed, total))/\(total)").monospacedDigit() }
+            }
+            .font(.caption)
+            .foregroundStyle(Color.blogMuted)
+            Group {
+                if total > 0 { ProgressView(value: Double(min(completed, total)), total: Double(total)) }
+                else { ProgressView() }
+            }
+            .progressViewStyle(.linear)
+            .tint(Color.blogPeach)
+            .accessibilityLabel(title)
+        }
+    }
+}
+
 // MARK: - Ambient Canvas & Dividers
 
 struct AmbientCanvasBackground: View {
@@ -416,248 +441,27 @@ struct SegmentedOption<Value: Hashable>: Identifiable {
     var id: Value { value }
 }
 
-private struct SegmentFrameKey<Value: Hashable>: PreferenceKey {
-    static var defaultValue: [Value: CGRect] { [:] }
-    static func reduce(value: inout [Value: CGRect], nextValue: () -> [Value: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { $1 })
-    }
-}
-
-/// Concentric capsule segmented control: both the outer track and the inner active/hover pills
-/// use true `Capsule()` geometry with a uniform 3pt inset so corner curvature aligns seamlessly.
-/// Supports both click switching and press-and-drag continuous sliding along the track.
 struct BlogSegmentedControl<Value: Hashable>: View {
     let title: String
     let options: [SegmentedOption<Value>]
     @Binding var selection: Value
     var compact = false
 
-    @State private var frames: [Value: CGRect] = [:]
-    @State private var hoveredValue: Value? = nil
-    @State private var isPressing = false
-    @State private var isDragging = false
-    @State private var dragStartValue: Value? = nil
-    @State private var dragStartOriginX: CGFloat = 0
-    @State private var dragGrabOffset: CGFloat = 0
-    @State private var dragPointerX: CGFloat? = nil
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var orderedFrames: [(value: Value, rect: CGRect)] {
-        options.compactMap { opt in
-            guard let r = frames[opt.value], r.width > 0 else { return nil }
-            return (opt.value, r)
-        }.sorted { $0.rect.midX < $1.rect.midX }
-    }
-
-    private func valueAt(x: CGFloat) -> Value? {
-        let items = orderedFrames
-        guard !items.isEmpty else { return nil }
-        if let hit = items.first(where: { x >= $0.rect.minX && x <= $0.rect.maxX }) {
-            return hit.value
-        }
-        return items.min(by: { abs($0.rect.midX - x) < abs($1.rect.midX - x) })?.value
-    }
-
-    private var activePillRect: CGRect? {
-        let items = orderedFrames
-        guard let first = items.first?.rect, let last = items.last?.rect else { return nil }
-
-        if isDragging, let pointerX = dragPointerX {
-            // Interpolate width and position continuously between adjacent segment centers
-            // while keeping the pill strictly inside the concentric 3pt-inset track bounds.
-            let clampedX = min(max(pointerX, first.midX), last.midX)
-            if items.count == 1 {
-                return first
-            }
-            for i in 0..<(items.count - 1) {
-                let a = items[i].rect
-                let b = items[i + 1].rect
-                if clampedX >= a.midX && clampedX <= b.midX {
-                    let span = max(b.midX - a.midX, 1)
-                    let t = (clampedX - a.midX) / span
-                    let w = a.width + (b.width - a.width) * t
-                    let rawMinX = clampedX - w / 2
-                    let minX = min(max(rawMinX, first.minX), last.maxX - w)
-                    return CGRect(x: minX, y: a.minY, width: w, height: a.height)
-                }
-            }
-            return clampedX <= first.midX ? first : last
-        }
-
-        return frames[selection] ?? first
-    }
-
-    private var displaySelection: Value {
-        if isDragging, let x = dragPointerX, let over = valueAt(x: x) {
-            return over
-        }
-        return selection
-    }
-
     var body: some View {
-        let pill = activePillRect
-        let highlighted = displaySelection
-
-        HStack(spacing: 2) {
+        Picker(title, selection: $selection) {
             ForEach(options) { option in
-                let isSelected = option.value == highlighted
-                let isHovered = !isDragging && hoveredValue == option.value && !isSelected
-
-                HStack(spacing: 5) {
-                    if let symbol = option.symbol {
-                        Image(systemName: symbol)
-                            .font(.system(size: compact ? 11 : 12, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Color.blogPeach : Color.blogSecondary)
-                    }
-                    Text(option.label)
-                        .font(.system(size: compact ? 12 : 12.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? Color.blogText : (isHovered ? Color.blogText.opacity(0.92) : Color.blogSecondary))
-                    if let count = option.count {
-                        Text("\(count)")
-                            .font(.system(size: compact ? 11 : 11.5, weight: isSelected ? .semibold : .medium).monospacedDigit())
-                            .foregroundStyle(isSelected ? Color.blogPeachSoft : Color.blogMuted)
-                    }
-                }
-                .padding(.horizontal, compact ? 11 : 13)
-                .padding(.vertical, compact ? 4.5 : 6)
-                .contentShape(Capsule())
-                .background {
-                    if isHovered && isEnabled {
-                        Capsule()
-                            .fill(Color.blogSurfaceHover)
-                    }
-                }
-                .background(
-                    GeometryReader { geo in
-                        Color.clear.preference(
-                            key: SegmentFrameKey<Value>.self,
-                            value: [option.value: geo.frame(in: .named("seg-track"))]
-                        )
-                    }
-                )
-                .onHover { inside in
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
-                        if inside {
-                            hoveredValue = option.value
-                        } else if hoveredValue == option.value {
-                            hoveredValue = nil
-                        }
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(option.label)
-                .accessibilityValue(option.count.map { "\($0) 项" } ?? "")
-                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
-                .accessibilityAction {
-                    guard isEnabled, selection != option.value else { return }
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.84)) {
-                        selection = option.value
-                    }
+                let text = option.count.map { "\(option.label) \($0)" } ?? option.label
+                if let symbol = option.symbol {
+                    Label(text, systemImage: symbol).tag(option.value)
+                } else {
+                    Text(text).tag(option.value)
                 }
             }
         }
-        .background(alignment: .topLeading) {
-            if let pill {
-                Capsule()
-                    .fill(Color.blogSlotActive)
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                Color.blogPeach.opacity(isPressing ? 0.48 : 0.35),
-                                lineWidth: 0.8
-                            )
-                    )
-                    .shadow(
-                        color: .black.opacity(isPressing ? 0.22 : 0.14),
-                        radius: isPressing ? 3.5 : 2,
-                        y: isPressing ? 1.5 : 1
-                    )
-                    .scaleEffect(isPressing && !reduceMotion ? 1.025 : 1.0)
-                    .frame(width: pill.width, height: pill.height)
-                    .offset(x: pill.minX, y: pill.minY)
-                    .animation(
-                        reduceMotion ? nil : (
-                            isDragging
-                                ? .interactiveSpring(response: 0.14, dampingFraction: 0.88)
-                                : .spring(response: 0.26, dampingFraction: 0.84)
-                        ),
-                        value: pill
-                    )
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isPressing)
-                    .allowsHitTesting(false)
-            }
-        }
-        .coordinateSpace(name: "seg-track")
-        .onPreferenceChange(SegmentFrameKey<Value>.self) { updated in
-            frames = updated
-        }
-        .contentShape(Capsule())
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .named("seg-track"))
-                .onChanged { value in
-                    guard isEnabled else { return }
-                    if !isPressing {
-                        isPressing = true
-                        let startVal = valueAt(x: value.startLocation.x) ?? selection
-                        dragStartValue = startVal
-                        dragStartOriginX = value.startLocation.x
-                        if startVal == selection, let currentRect = frames[selection] {
-                            dragGrabOffset = value.startLocation.x - currentRect.midX
-                        } else {
-                            dragGrabOffset = 0
-                        }
-                    }
-                    if abs(value.location.x - dragStartOriginX) > 3 || isDragging {
-                        isDragging = true
-                        dragPointerX = value.location.x - dragGrabOffset
-                    }
-                }
-                .onEnded { value in
-                    guard isEnabled else {
-                        isPressing = false
-                        isDragging = false
-                        dragPointerX = nil
-                        return
-                    }
-                    let finalX = isDragging ? (value.location.x - dragGrabOffset) : value.location.x
-                    let target = valueAt(x: finalX) ?? dragStartValue ?? selection
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.84)) {
-                        isPressing = false
-                        isDragging = false
-                        dragGrabOffset = 0
-                        dragPointerX = nil
-                        if selection != target {
-                            selection = target
-                        }
-                    }
-                }
-        )
-        .padding(3)
-        .background(
-            Capsule()
-                .fill(Color.blogSlot)
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.blogStrokeStrong, lineWidth: 0.8)
-        )
-        .pointingHandCursor(isEnabled)
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(compact ? .small : .regular)
         .fixedSize()
-        .focusable()
-        .onKeyPress(keys: [.leftArrow, .rightArrow]) { key in
-            let segments = orderedFrames
-            guard isEnabled, key.modifiers.isEmpty,
-                  let current = segments.firstIndex(where: { $0.value == selection }) else { return .ignored }
-            let next = current + (key.key == .rightArrow ? 1 : -1)
-            if segments.indices.contains(next) {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
-                    selection = segments[next].value
-                }
-            }
-            return .handled
-        }
-        .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
     }
 }
@@ -829,9 +633,9 @@ struct EmptyWorkspace: View {
                     Button(actionTitle, action: action).buttonStyle(BlogPrimaryButtonStyle())
                 }
                 if settings {
-                    Button("连接设置  ⌘,") { AppModel.shared.showingSettings = true }
+                    Button("个人设置  ⌘,") { AppModel.shared.showingSettings = true }
                         .buttonStyle(BlogSecondaryButtonStyle())
-                        .accessibilityLabel("打开连接设置")
+                        .accessibilityLabel("打开个人设置")
                 }
             }
             .padding(.top, 2)

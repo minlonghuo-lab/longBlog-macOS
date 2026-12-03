@@ -46,7 +46,7 @@ struct MemosWorkspace: View {
                 BlogSegmentedControl(
                     title: "说说列表",
                     options: [
-                        SegmentedOption(value: false, label: "时间线"),
+                        SegmentedOption(value: false, label: "公开"),
                         SegmentedOption(value: true, label: "已归档")
                     ],
                     selection: Binding(get: { model.archived }, set: { model.setArchived($0) }),
@@ -73,7 +73,7 @@ struct MemosWorkspace: View {
                         symbol: "quote.bubble",
                         title: model.search.isEmpty ? "暂无说说" : "没有匹配的说说",
                         detail: model.search.isEmpty
-                            ? "连接并验证 legacy Memos 账户后即可浏览与发布说说。"
+                            ? "使用已授权的 GitHub 账号查看和发布说说。"
                             : "换个搜索词试试。",
                         settings: !model.errors.isEmpty
                     )
@@ -107,21 +107,19 @@ struct MemosWorkspace: View {
                 Image(systemName: model.username.isEmpty ? "person.crop.circle.badge.questionmark" : "person.crop.circle.fill")
                     .foregroundStyle(model.username.isEmpty ? Color.blogMuted : Color.blogPeach)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(model.username.isEmpty ? "尚未验证账户" : "@\(model.username)")
+                    Text(model.username.isEmpty ? "说说尚未连接" : "@\(model.username)")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.blogSecondary)
                         .lineLimit(1)
-                    if model.cacheTotal > 0 {
-                        Text(model.cacheRunning
-                             ? "正在本地缓存附件 \(model.cacheCompleted)/\(model.cacheTotal)…"
-                             : "本地附件 \(model.cacheCompleted)/\(model.cacheTotal)")
+                    if model.cacheTotal > 0 && !model.cacheRunning {
+                        Text("本地附件 \(model.cacheCompleted)/\(model.cacheTotal)")
                             .font(.system(size: 11).monospacedDigit())
                             .foregroundStyle(Color.blogMuted)
                             .lineLimit(1)
                     }
                 }
                 Spacer()
-                Button("验证 / 刷新") { model.refresh() }
+                Button("刷新") { model.refresh() }
                     .buttonStyle(.plain)
                     .pointingHandCursor(!model.busy)
                     .font(.system(size: 11.5, weight: .medium))
@@ -130,6 +128,12 @@ struct MemosWorkspace: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            if model.initialMemoTotal > 0 {
+                let percent = model.initialMemoCompleted * 100 / model.initialMemoTotal
+                WorkspaceTransferProgress(title: "首次同步说说 · \(percent)%", completed: model.initialMemoCompleted, total: model.initialMemoTotal)
+                .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+            }
         }
     }
 
@@ -810,6 +814,18 @@ private struct MemoAttachmentPreview: View {
         MemoMediaKind.detect(mime: active.mime, ext: active.url.pathExtension.lowercased())
     }
 
+    private func saveImage(_ item: MemoPreviewItem) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = item.name
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: item.url, options: .mappedIfSafe)
+            try data.write(to: destination, options: .atomic)
+        } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Unified top bar with Liquid Glass action controls
@@ -888,6 +904,22 @@ private struct MemoAttachmentPreview: View {
                         .keyboardShortcut("+", modifiers: .command)
                         .accessibilityLabel("放大图片")
                         .help("放大  ⌘+")
+                    }
+
+                    if kind == .image {
+                        Menu {
+                            Button("保存图片…", systemImage: "square.and.arrow.down") { saveImage(active) }
+                            ShareLink(item: active.url) { Label("发送图片", systemImage: "square.and.arrow.up") }
+                            Button("复制图片", systemImage: "doc.on.doc") {
+                                if let image = NSImage(contentsOf: active.url) {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.writeObjects([image])
+                                }
+                            }
+                        } label: { Image(systemName: "ellipsis.circle") }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .accessibilityLabel("图片操作")
                     }
 
                     Button {

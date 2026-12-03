@@ -7,8 +7,6 @@ extern NSString *const LBMemosCacheDidChange;
 - (nullable NSArray<NSDictionary *> *)cachedState:(NSString *)state;
 - (nullable NSURL *)cachedResource:(NSDictionary *)resource;
 - (void)invalidateCachedResource:(NSDictionary *)resource;
-// Native media transport shares the same explicit 401 invalidation policy.
-- (void)requireAuthentication;
 // Resource cache stores originals, account-scoped and never in public mirror.
 // Called after BOTH complete state snapshots are verified; unchanged originals
 // reused, stale/unreferenced cache removed only on a complete successful sync.

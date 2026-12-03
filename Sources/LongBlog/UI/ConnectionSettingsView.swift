@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 
 struct ConnectionSettingsView: View {
@@ -9,6 +10,7 @@ struct ConnectionSettingsView: View {
     @State private var values: [String: String] = [:]
     @State private var baseline: [String: String] = [:]
     @State private var loadedSettings = false
+    @State private var showingAbout = false
     @State private var showingDraftCloud = false
     @State private var draftCloudStatus = LBDraftCloud.shared.statusTitle
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.dark.rawValue
@@ -25,12 +27,18 @@ struct ConnectionSettingsView: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("个人设置").font(.system(size: 19, weight: .bold))
-                    Text("公开地址写入偏好设置；访问令牌仅保存在 macOS Keychain")
+                    Text("使用 GitHub 账号连接 longBlog 与站点服务")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.blogMuted)
                 }
                 Spacer()
                 if dirty { StatusBadge(text: "尚未保存", color: .blogAmber, dot: true, pill: true) }
+                Button {
+                    showingAbout = true
+                } label: {
+                    Label("关于 longBlog", systemImage: "info.circle")
+                }
+                .buttonStyle(BlogSecondaryButtonStyle(compact: true))
                 Button("完成") { close() }
                     .buttonStyle(BlogSecondaryButtonStyle(compact: true))
                     .keyboardShortcut(.cancelAction)
@@ -42,6 +50,34 @@ struct ConnectionSettingsView: View {
             HairlineDivider()
 
             Form {
+                Section("GitHub 账号") {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.crop.circle.fill").foregroundStyle(Color.blogPeach)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(app.ownerSignedIn ? "站长账号 · GitHub #\(app.ownerSubject)" : "使用 GitHub 登录")
+                            if app.ownerSignedIn { Text(app.ownerRepository).font(.caption).foregroundStyle(Color.blogMuted) }
+                        }
+                        Spacer()
+                        if app.ownerSignedIn {
+                            Button("退出本机") { app.signOutOwner() }
+                        } else {
+                            Button(app.ownerSignInBusy ? "正在登录…" : "登录") { app.signInWithGitHub() }
+                                .disabled(app.ownerSignInBusy)
+                        }
+                    }
+                    if let error = app.ownerAuthError {
+                        Text(error).font(.caption).foregroundStyle(Color.blogMuted)
+                    }
+                    if app.legacyCleanupPending {
+                        HStack {
+                            Text("旧凭证等待 macOS 钥匙串授权删除。")
+                                .font(.caption).foregroundStyle(Color.blogMuted)
+                            Spacer()
+                            Button("清理旧凭证") { app.cleanupLegacyCredentials(interactive: true) }
+                                .disabled(app.legacyCleanupBusy)
+                        }
+                    }
+                }
                 Section {
                     Button { showingDraftCloud = true } label: {
                         HStack(spacing: 10) {
@@ -54,32 +90,12 @@ struct ConnectionSettingsView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(!app.ownerSignedIn)
                 }
                 Section("站点与证书监控") {
                     TextField("站点 HTTPS URL", text: field("site"))
                     TextField("证书监控域名（英文逗号分隔）", text: field("hosts"))
                     Text("仪表盘将直接探测公开站点构建标记与各域名 TLS 证书剩余有效期。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section("GitHub · 文章与 .env") {
-                    TextField("仓库 owner/repository", text: field("repo"))
-                    SecureField("GitHub Personal Access Token", text: field("githubToken"))
-                        .accessibilityLabel("GitHub 令牌")
-                    Text("需仓库 Contents 读写权限。令牌仅存入应用 Keychain，绝不写入 .env 或预览页面。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section("终端留言") {
-                    TextField("留言 API HTTPS URL", text: field("inboxURL"))
-                    SecureField("站长 owner key", text: field("inboxToken"))
-                        .accessibilityLabel("留言站长密钥")
-                }
-                Section("Memos · legacy API") {
-                    TextField("Memos HTTPS 根地址", text: field("memosURL"))
-                    SecureField("Memos Access Token", text: field("memosToken"))
-                        .accessibilityLabel("Memos 令牌")
-                    Text("公开说说镜像与私有 Memos 账户相互独立；保存后可在说说页验证账户。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -105,9 +121,9 @@ struct ConnectionSettingsView: View {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                                 }
                             }
-                            Button("恢复默认…") { resetFolder() }.disabled(locked)
+                            Button("恢复默认…") { resetFolder() }.disabled(locked || !app.ownerSignedIn)
                         }
-                        Button("选择文件夹…") { chooseFolder() }.disabled(locked)
+                        Button("选择文件夹…") { chooseFolder() }.disabled(locked || !app.ownerSignedIn)
                     }
                     Text("默认使用 Application Support/longBlog/Posts。外部文件夹采用安全作用域书签绑定，不会自动迁移或删除原有文件。")
                         .font(.caption)
@@ -158,19 +174,19 @@ struct ConnectionSettingsView: View {
                 if !loadedSettings {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("正在读取本地连接设置…").font(.system(size: 12)).foregroundStyle(Color.blogMuted)
+                        Text("正在读取个人设置…").font(.system(size: 12)).foregroundStyle(Color.blogMuted)
                     }
                 } else if locked {
-                    Text("当前有任务执行中，连接修改暂时锁定。")
+                    Text("当前有任务执行中，暂时无法修改设置。")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.blogMuted)
                 } else {
-                    Text("各服务相互独立；清空对应令牌即可断开该服务。")
+                    Text("文章、站点配置、留言与说说由登录的账号自动关联。")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.blogMuted)
                 }
                 Spacer()
-                Button("保存连接…") { save() }
+                Button("保存设置…") { save() }
                     .buttonStyle(BlogPrimaryButtonStyle())
                     .keyboardShortcut(.defaultAction)
                     .disabled(locked || !dirty)
@@ -182,6 +198,7 @@ struct ConnectionSettingsView: View {
         .foregroundStyle(Color.blogText)
         .background(Color.blogBackground)
         .tint(Color.blogPeach)
+        .sheet(isPresented: $showingAbout) { LongBlogAboutView() }
         .interactiveDismissDisabled(dirty || status.busy)
         .task {
             guard !loadedSettings else { return }
@@ -196,7 +213,7 @@ struct ConnectionSettingsView: View {
 
     private func close() {
         if dirty {
-            app.confirm("放弃尚未保存的连接修改？", "已保存的 Keychain 和服务配置不受影响。", button: "放弃并关闭", destructive: true) { dismiss() }
+            app.confirm("放弃尚未保存的设置？", "当前表单中的修改会被丢弃。", button: "放弃并关闭", destructive: true) { dismiss() }
         } else {
             dismiss()
         }
@@ -249,17 +266,53 @@ struct ConnectionSettingsView: View {
 
     private func save() {
         guard !locked else { return }
-        guard app.dirtyNames.isEmpty else {
-            status.errors["save"] = "请先保存或放弃编辑中的\(app.dirtyNames.joined(separator: "、"))，避免将旧账户的编辑写入新连接。"
-            return
-        }
         let frozen = values
-        app.confirm("保存这些服务连接？", "令牌保存在此 Mac 的钥匙串中。保存后会在后台读取站点状态。", button: "保存连接") {
-            status.run("save", "settings.save", frozen, success: "连接已保存，正在更新站点状态。") { _ in
-                baseline = frozen
-                app.resetConnectionViews()
-                app.refreshIfNeeded()
+        status.run("save", "settings.save", frozen, success: "个人设置已保存。") { _ in
+            baseline = frozen
+            app.dashboard.invalidate()
+            app.refreshIfNeeded()
+        }
+    }
+
+}
+
+private struct LongBlogAboutView: View {
+    @Environment(\.dismiss) private var dismiss
+    private let repository = "https://github.com/minlonghuo-lab/longBlog-macOS"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Button { dismiss() } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(BlogSecondaryButtonStyle(compact: true))
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("返回个人设置")
+                Text("关于").font(.headline)
+                Spacer()
+            }
+            VStack(spacing: 9) {
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable().scaledToFit().frame(width: 80, height: 80)
+                    .accessibilityHidden(true)
+                Text("longBlog").font(.system(size: 25, weight: .bold))
+                let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+                let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+                Text("版本 \(version) (\(build))").foregroundStyle(Color.blogMuted)
+                Text("管理文章、说说与终端留言。").foregroundStyle(Color.blogSecondary)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 8)
+            Panel("链接") {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let url = URL(string: repository) { Link(destination: url) { Label("GitHub 仓库", systemImage: "link") } }
+                    HairlineDivider()
+                    if let url = URL(string: repository + "/issues") {
+                        Link(destination: url) { Label("报告问题", systemImage: "exclamationmark.bubble") }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .padding(22).frame(width: 390)
+        .foregroundStyle(Color.blogText).background(Color.blogBackground).tint(Color.blogPeach)
     }
 }

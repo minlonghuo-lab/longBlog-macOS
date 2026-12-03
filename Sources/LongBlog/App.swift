@@ -14,7 +14,7 @@ struct LongBlogApp: App {
         Settings { EmptyView() }
         .commands {
             CommandGroup(replacing: .appSettings) {
-                Button("连接设置…") { post("settings") }
+                Button("个人设置…") { post("settings") }
                     .keyboardShortcut(",")
                     .disabled(app.connectionLocked)
             }
@@ -136,8 +136,9 @@ final class LongBlogAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         } else {
             AppAppearance.apply()
         }
-        _ = AppModel.shared // installs the single menu-command router
+        let app = AppModel.shared // installs the single menu-command router
         if !args.contains("--smoke-test") { LBStartDraftCloud() }
+        app.restoreOwnerSession()
         showWorkspace()
         menuBar.setupIfEnabled()
 
@@ -371,7 +372,9 @@ final class LongBlogAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func applicationDidBecomeActive(_ notification: Notification) {
         if !ProcessInfo.processInfo.arguments.contains("--smoke-test") {
-            LBDraftCloud.shared.setForeground(true)
+            let app = AppModel.shared
+            LBDraftCloud.shared.setForeground(app.ownerSignedIn)
+            app.refreshOwnerProfile()
         }
     }
 

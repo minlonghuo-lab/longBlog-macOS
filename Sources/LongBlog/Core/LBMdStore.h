@@ -3,10 +3,13 @@
 NS_ASSUME_NONNULL_BEGIN
 
 extern NSString *const LBMdStoreDidChange;
+extern NSNotificationName const LBArticleOperationProgressDidChange;
 
 @interface LBMdStore : NSObject
 
 + (instancetype)shared;
+/// Main-queue updates for the active transaction. A zero total denotes an indeterminate phase.
+@property (atomic, copy, readonly, nullable) NSDictionary<NSString *, id> *articleOperationProgress;
 /// Independent explicitly supplied local workspace; no defaults, Keychain,
 /// bookmarks, or network are touched. Useful for offline tooling and fixtures.
 /// The directory must exist and be a real directory, not a symlink. The caller
@@ -23,6 +26,7 @@ extern NSString *const LBMdStoreDidChange;
 - (void)publishArticle:(NSString *)noteId done:(void (^)(NSError * _Nullable error))done;
 - (void)unpublishArticle:(NSString *)noteId done:(void (^)(NSError * _Nullable error))done;
 /// Deletes remote md + html atomically before local removal. Never deletes shared attachments.
+- (void)deleteLocalDraft:(NSString *)noteId done:(void (^)(NSError * _Nullable error))done;
 - (void)deleteArticle:(NSString *)noteId done:(void (^)(NSError * _Nullable error))done;
 
 /// Root directory where articles are stored (standard .md files).

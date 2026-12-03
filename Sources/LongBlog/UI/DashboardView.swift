@@ -3,8 +3,8 @@ import AppKit
 
 struct DashboardView: View {
     @ObservedObject var model: DashboardModel
-    @ObservedObject private var app = AppModel.shared
     @ObservedObject private var posts = AppModel.shared.posts
+    @ObservedObject private var app = AppModel.shared
     @ObservedObject private var inbox = AppModel.shared.inbox
 
     private let columns = Array(repeating: GridItem(.flexible(minimum: 160), spacing: 16, alignment: .top), count: 4)
@@ -17,7 +17,6 @@ struct DashboardView: View {
     }
 
     private var postsValue: String {
-        if posts.loaded { return String(posts.articles.count) }
         if let n = model.data["postsCount"] as? NSNumber { return n.stringValue }
         return "—"
     }
@@ -25,11 +24,10 @@ struct DashboardView: View {
     private var postsNote: String {
         let ts = (model.data["latestPostAt"] as? NSNumber)?.doubleValue ?? 0
         if ts > 0 { return "最近：\(shortDateTimeLabel(ts))" }
-        if let first = posts.articles.first {
-            let localTs = max(first.number("updatedAt"), max(first.number("publishedAt"), first.number("createdAt")))
-            if localTs > 0 { return "最近：\(shortDateTimeLabel(localTs))" }
+        if let count = model.data["postsCount"] as? NSNumber {
+            return count.intValue > 0 ? "已公开发布" : "暂无公开文章"
         }
-        return "本地工作区文章"
+        return "等待站点响应"
     }
 
     private var memosNote: String {
@@ -41,7 +39,7 @@ struct DashboardView: View {
     private var friendsNote: String {
         if model.data["friendsCount"] is NSNumber { return "从 GitHub .env 读取" }
         guard let configured = model.data["githubConfigured"] as? Bool else { return "正在读取站点配置" }
-        return configured ? "正在读取 .env" : "请在连接设置保存 GitHub 令牌"
+        return configured ? "正在读取 .env" : "请使用 GitHub 登录 longBlog"
     }
 
     var body: some View {
@@ -179,7 +177,6 @@ struct DashboardView: View {
     private var deploymentCard: some View {
         let head = model.data["head"] as? [String: Any] ?? [:]
         let build = model.data["build"] as? [String: Any] ?? [:]
-        let version = model.data["memosVersion"] as? [String: Any] ?? [:]
         let sha = head["sha"] as? String ?? ""
         let shortSHA = sha.isEmpty ? "—" : String(sha.prefix(7))
         let deployState = model.data["deployState"] as? String ?? "尚未读取部署状态"
@@ -197,15 +194,6 @@ struct DashboardView: View {
             }
             let verified = model.refreshed.map { " · 核验\(relativeTimeLabel($0.timeIntervalSince1970, milliseconds: false))" } ?? ""
             return ("\(formattedISOBuildTime(builtAt))\(verified)", .blogGreen)
-        }()
-
-        let heartbeatLine: (String, Color) = {
-            if let checked = version["checkedAt"] as? NSNumber {
-                let raw = checked.doubleValue
-                let ms = raw > 1e11 ? raw : raw * 1000
-                return (relativeTimeLabel(ms), .blogGreen)
-            }
-            return ("尚未获取镜像心跳", .blogMuted)
         }()
 
         return Panel("部署") {
@@ -261,12 +249,6 @@ struct DashboardView: View {
                             .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(Color.blogSecondary)
                     }
-                }
-
-                HStack {
-                    Text("说说镜像心跳").font(.system(size: 13.5)).foregroundStyle(Color.blogText)
-                    Spacer()
-                    Text(heartbeatLine.0).font(.system(size: 13, weight: .medium)).foregroundStyle(heartbeatLine.1)
                 }
 
                 Spacer(minLength: 10)

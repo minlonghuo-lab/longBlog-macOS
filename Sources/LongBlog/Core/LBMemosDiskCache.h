@@ -8,14 +8,14 @@
 @property (nonatomic, readonly) NSDictionary<NSString *, NSString *> *validators;
 - (void)replaceState:(NSString *)state rows:(NSArray *)rows validator:(NSString *)etag done:(void (^)(NSError *error))done;
 + (NSString *)fingerprint:(NSDictionary *)resource;
-// Private protected binding uses SHA256(base + SHA256(exact credential)); no
-// plaintext credential is persisted. Loading a binding NEVER validates writes.
-// Read-only profile selected by the last successful authentication on this Mac.
-+ (void)loadOfflineBindingForBase:(NSString *)base done:(void (^)(NSNumber *uid))done;
-+ (void)clearOfflineBinding;
-+ (void)loadBindingForBase:(NSString *)base token:(NSString *)token done:(void (^)(NSNumber *uid))done;
-+ (void)saveBindingForBase:(NSString *)base token:(NSString *)token userID:(NSNumber *)uid done:(void (^)(NSError *error))done;
-+ (void)revokeBindingForBase:(NSString *)base token:(NSString *)token;
+// Read-only UID binding keyed by the active gateway, site, subject and Memos instance.
+// Loading a binding never validates writes.
++ (void)loadOwnerBindingForScope:(NSString *)scope done:(void (^)(NSNumber *uid))done;
++ (void)saveOwnerBindingForScope:(NSString *)scope userID:(NSNumber *)uid done:(void (^)(NSError *error))done;
++ (void)revokeOwnerBindingForScope:(NSString *)scope;
++ (void)removeLegacyCredentialBindings;
+- (BOOL)initialPullComplete;
+- (void)markInitialPullComplete:(void (^)(NSError *error))done;
 - (instancetype)initWithBase:(NSString *)canonicalBase userID:(NSNumber *)userID;
 // Retire this instance immediately without deleting persistent data. Instances
 // for the same namespace share one serial IO queue across reset/replacement.

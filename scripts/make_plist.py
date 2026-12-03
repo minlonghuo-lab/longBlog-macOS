@@ -16,6 +16,11 @@ manifest = {
     'CFBundleShortVersionString': version,
     'CFBundleVersion': build,
     'CFBundleIconFile': 'AppIcon',
+    'CFBundleURLTypes': [{
+        'CFBundleTypeRole': 'Viewer',
+        'CFBundleURLName': 'com.huowenlong.longblog.macos.auth',
+        'CFBundleURLSchemes': ['com.huowenlong.longblog.inbox.auth'],
+    }],
     'NSHighResolutionCapable': True,
     'NSPrincipalClass': 'NSApplication',
     'NSSupportsAutomaticGraphicsSwitching': True,
