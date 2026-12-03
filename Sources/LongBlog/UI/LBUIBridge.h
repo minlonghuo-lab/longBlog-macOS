@@ -7,3 +7,4 @@ FOUNDATION_EXPORT void LBUIRequest(NSString *operation, NSDictionary<NSString *,
 NS_ASSUME_NONNULL_END
 
 FOUNDATION_EXPORT void LBStartDraftCloud(void);
+FOUNDATION_EXPORT void LBResetOwnerServices(void);

@@ -132,6 +132,39 @@ function sanitize(html, doc, payload) {
   return fragment;
 }
 
+function renderCallouts(content, doc) {
+  const labels = {note:'提示', tip:'建议', important:'重要', caution:'注意', warning:'警告'};
+  // Move only the sanitized children. Markdown and imported HTML use the same path.
+  for (const quote of content.querySelectorAll('blockquote')) {
+    const paragraph = quote.firstElementChild;
+    if (paragraph?.localName !== 'p') continue;
+    if (quote.firstChild !== paragraph && (quote.firstChild?.nodeType !== 3 || quote.firstChild.textContent.trim())) continue;
+    const marker = paragraph.firstChild;
+    if (marker?.nodeType !== 3) continue;
+    const match = /^\s*\[!(NOTE|TIP|IMPORTANT|CAUTION|WARNING)\](?=$|\s)/i.exec(marker.textContent);
+    if (!match) continue;
+    const remainder = marker.textContent.slice(match[0].length).trimStart();
+    if (remainder) marker.textContent = remainder;
+    else marker.remove();
+    if (paragraph.firstChild?.localName === 'br') paragraph.firstChild.remove();
+    if (!paragraph.hasChildNodes()) paragraph.remove();
+    const aside = doc.createElement('aside');
+    aside.className = 'admonition ' + match[1].toLowerCase();
+    while (quote.firstChild) aside.append(quote.firstChild);
+    quote.replaceWith(aside);
+  }
+  for (const callout of content.querySelectorAll('aside.admonition')) {
+    const kind = Object.keys(labels).find(kind => callout.classList.contains(kind));
+    if (!kind) continue;
+    callout.setAttribute('role', 'note');
+    callout.setAttribute('aria-label', labels[kind]);
+    const icon = doc.createElement('span');
+    icon.className = 'reader-callout-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    callout.prepend(icon);
+  }
+}
+
 function renderMath(content, doc) {
   let count = 0;
   function typeset(element, token) {
@@ -192,6 +225,7 @@ async function render(payload) {
     if (titleNode) {const t=typeof payload.title === 'string' ? payload.title.trim().slice(0,500) : '';titleNode.textContent=t;titleNode.hidden=!t;}
     const html=payload.bodyFormat === 'html' ? payload.body : markdownHTML(payload.body);
     const clean=sanitize(html,doc,payload);
+    renderCallouts(clean,doc);
     content.replaceChildren(clean);
     if (visibleRoot !== payload.resourceBase) {
       visibleRoot = payload.resourceBase;

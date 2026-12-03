@@ -125,8 +125,30 @@ struct RootView: View {
     // MARK: - Persistent Section Host (AppKit isHidden Isolation + GPU CATransition)
 
     @ViewBuilder private var sectionContent: some View {
-        PersistentSectionHost(activeSection: app.section, app: app)
+        if app.ownerSignedIn {
+            PersistentSectionHost(activeSection: app.section, app: app)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: "person.crop.circle.badge.checkmark")
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(Color.blogPeach)
+                    .accessibilityHidden(true)
+                Text(app.ownerNeedsSignIn ? "请重新登录 longBlog" : "登录后查看\(app.section.rawValue)")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("使用已授权的 GitHub 站长账号进入工作区。")
+                    .foregroundStyle(Color.blogMuted)
+                Button(app.ownerSignInBusy ? "正在登录…" : "使用 GitHub 登录") { app.signInWithGitHub() }
+                    .buttonStyle(BlogPrimaryButtonStyle())
+                    .disabled(app.ownerSignInBusy)
+                if let error = app.ownerAuthError {
+                    Text(error).font(.callout).foregroundStyle(Color.blogMuted).multilineTextAlignment(.center)
+                }
+            }
+            .padding(32)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 
     // MARK: - Toolbar Metadata & Controls
@@ -161,6 +183,7 @@ struct RootView: View {
     }
 
     private var statusSubtitle: (dot: Color?, text: String, tint: Color) {
+        guard app.ownerSignedIn else { return (nil, "", .blogMuted) }
         switch app.section {
         case .dashboard:
             let build = dashboard.data["build"] as? [String: Any] ?? [:]
@@ -187,9 +210,9 @@ struct RootView: View {
         case .memos:
             if memos.loaded {
                 let who = memos.username.isEmpty ? "" : "@\(memos.username) · "
-                return (nil, "\(who)共 \(memos.items.count)\(memos.more ? "+" : "") 条 · \(memos.archived ? "归档" : "时间线")", .blogMuted)
+                return (nil, "\(who)共 \(memos.items.count)\(memos.more ? "+" : "") 条 · \(memos.archived ? "公开归档" : "公开")", .blogMuted)
             }
-            return (nil, "legacy Memos 时间线与私密记录", .blogMuted)
+            return (nil, "公开说说与归档", .blogMuted)
         case .configuration:
             let repo = configuration.repository.isEmpty ? ((dashboard.data["repo"] as? String) ?? "GitHub") : configuration.repository
             return (nil, "\(repo) · main · .env", .blogMuted)
@@ -252,6 +275,9 @@ struct RootView: View {
             }
         }
         .frame(minHeight: 30)
+        .opacity(app.ownerSignedIn ? 1 : 0)
+        .allowsHitTesting(app.ownerSignedIn)
+        .accessibilityHidden(!app.ownerSignedIn)
         .transaction { $0.animation = nil }
     }
 
@@ -444,8 +470,8 @@ private struct WorkspaceSidebar: View {
                 .buttonStyle(.plain)
                 .onHover { settingsHover = $0 }
                 .pointingHandCursor()
-                .help("服务与连接设置  ⌘,")
-                .accessibilityLabel("连接设置")
+                .help("个人设置  ⌘,")
+                .accessibilityLabel("个人设置")
 
                 Rectangle()
                     .fill(Color.blogDivider)
@@ -455,8 +481,8 @@ private struct WorkspaceSidebar: View {
                 HStack(spacing: 3) {
                     SidebarFooterIconButton(
                         symbol: "gearshape",
-                        help: "服务与连接设置  ⌘,",
-                        accessibilityLabel: "连接设置"
+                        help: "个人设置  ⌘,",
+                        accessibilityLabel: "个人设置"
                     ) {
                         app.showingSettings = true
                     }
@@ -493,14 +519,13 @@ private struct WorkspaceSidebar: View {
     private func badge(_ section: WorkspaceSection) -> String? {
         switch section {
         case .inbox:
-            if inbox.unread > 0 { return "\(inbox.unread)" }
-            return inbox.loaded ? "0" : nil
+            return inbox.activeCount.map(String.init)
         case .posts:
-            if posts.loaded { return "\(posts.articles.count)" }
+            if posts.loaded { return "\(posts.publishedCount)" }
             if let n = dashboard.data["postsCount"] as? NSNumber { return n.stringValue }
             return nil
         case .memos:
-            if memos.loaded { return "\(memos.items.count)\(memos.more ? "+" : "")" }
+            if let count = memos.publicTimelineCount { return String(count) }
             if let n = dashboard.data["publicMemosCount"] as? NSNumber { return n.stringValue }
             return nil
         case .configuration:
@@ -639,7 +664,7 @@ private struct ShortcutsHelpPopover: View {
         ]),
         ("查找与设置", "gearshape", [
             Item(key: "⌘F", label: "搜索当前列表或编辑器内查找"),
-            Item(key: "⌘,", label: "打开服务与连接设置"),
+            Item(key: "⌘,", label: "打开个人设置"),
             Item(key: "⌘/", label: "显示或隐藏此快捷键指南")
         ])
     ]

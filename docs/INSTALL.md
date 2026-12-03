@@ -4,7 +4,7 @@
 
 - macOS 14 Sonoma 或更新版本。
 - 同一 DMG 内含 arm64 / x86_64 通用程序，可用于 Apple Silicon 和受支持的 Intel Mac。
-- 网络功能需要你自己的 longBlog 服务、GitHub 内容仓库、legacy Memos 或 AI 接口配置。
+- 工作区使用已获 longBlog 管理网关授权的 GitHub 站长账号。
 
 ## 安装
 
@@ -18,16 +18,11 @@
 
 ## 首次配置
 
-使用 `⌘,` 打开连接设置，按需配置：
+1. 点击「使用 GitHub 登录」，在系统授权窗口确认站长账号。首次在每台设备上登录一次。
+2. 登录后，管理网关会提供此账号绑定的文章仓库、站点配置、留言和说说权限。会话保存在当前 Mac 的钥匙串中。
+3. 按 `⌘,` 打开「个人设置」，可调整公开站点、证书监控、文章目录和 iCloud 草稿同步。
 
-- **站点 URL**：longBlog 公开数据镜像及构建标记的站点根地址。
-- **GitHub 仓库**：填写站点内容仓库 `owner/repo`，不是本 macOS 客户端仓库；Token 需要目标仓库的 Contents 读写权限。
-- **文章目录**：默认使用 macOS Application Support 下的独立目录；可在设置中选择文件夹。首次同步前备份已有内容。
-- **留言 API 与 Owner Key**：对应 longBlog 终端留言协议，不是通用邮箱。
-- **Memos 服务与 Token**：legacy `/api/v1/memo` 数字 ID 协议，不保证兼容所有新版 Memos。
-- **AI**：在文章编辑器的 AI 辅助面板中配置 HTTPS Base URL、模型和 API Key。
-
-秘密保存在本机 Keychain，普通偏好保存在 UserDefaults。macOS 版使用独立 Bundle ID 与 Keychain 命名空间，不会自动继承手机上的凭据或文章目录。
+升级后 App 会清理旧 GitHub Token、留言 Owner Key 和 Memos Token。若钥匙串需要授权，个人设置会显示「清理旧凭证」供重试。文章和草稿保存在原目录。AI 写作面板可独立配置所用模型服务的 HTTPS 接口与 API Key。
 
 ## 数据安全
 

@@ -52,7 +52,9 @@ static BOOL LBCRows(id rows, NSNumber *uid, NSString *state) {
 // Atomic: main retires an instance while namespace IO may be executing.
 @property (atomic) BOOL invalidated;
 @end
-@implementation LBMemosDiskCache
+@implementation LBMemosDiskCache {
+  BOOL _initialPullComplete;
+}
 + (dispatch_queue_t)queueForNamespace:(NSString *)namespace {
   static NSMutableDictionary<NSString *, dispatch_queue_t> *queues;
   static dispatch_once_t once;
@@ -81,30 +83,19 @@ static BOOL LBCRows(id rows, NSNumber *uid, NSString *state) {
   dispatch_once(&once, ^{ queue = dispatch_queue_create("com.longblog.memos.cache.binding", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); });
   return queue;
 }
-+ (NSURL *)bindingURLForBase:(NSString *)base token:(NSString *)token {
-  if (!base.length || !token.length) return nil;
-  NSURL *support = LBApplicationSupportURL();
-  NSURL *directory = [support URLByAppendingPathComponent:@"MemosCacheBindings-v1" isDirectory:YES];
-  NSString *key = LBCHash([NSString stringWithFormat:@"%@\n%@", base, LBCHash(token)]);
-  return [directory URLByAppendingPathComponent:[key stringByAppendingString:@".json"]];
++ (NSURL *)bindingURLForScope:(NSString *)scope {
+  if (!scope.length) return nil;
+  NSURL *directory = [LBApplicationSupportURL() URLByAppendingPathComponent:@"MemosOwnerBindings-v2" isDirectory:YES];
+  return [directory URLByAppendingPathComponent:[LBCHash(scope) stringByAppendingString:@".json"]];
 }
-+ (void)loadBindingForBase:(NSString *)base token:(NSString *)token done:(void (^)(NSNumber *))done {
-  [self readBindingURL:[self bindingURLForBase:base token:token] done:done];
-}
-+ (void)clearOfflineBinding {
++ (void)removeLegacyCredentialBindings {
   [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LBMemosOfflineProfile"];
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LBMemosBaseURL"];
+  NSURL *directory = [LBApplicationSupportURL() URLByAppendingPathComponent:@"MemosCacheBindings-v1" isDirectory:YES];
+  dispatch_async([self bindingQueue], ^{ [NSFileManager.defaultManager removeItemAtURL:directory error:NULL]; });
 }
-+ (void)loadOfflineBindingForBase:(NSString *)base done:(void (^)(NSNumber *))done {
-  NSDictionary *profile = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"LBMemosOfflineProfile"];
-  NSString *name = profile[@"binding"];
-  if (![base isEqual:profile[@"base"]] || ![name isKindOfClass:NSString.class] ||
-      [name rangeOfString:@"^[0-9a-f]{64}\\.json$" options:NSRegularExpressionSearch].location == NSNotFound) {
-    done(nil); return;
-  }
-  NSURL *parent = [LBApplicationSupportURL() URLByAppendingPathComponent:@"MemosCacheBindings-v1"];
-  [self readBindingURL:[parent URLByAppendingPathComponent:name] done:done];
-}
-+ (void)readBindingURL:(NSURL *)url done:(void (^)(NSNumber *))done {
++ (void)loadOwnerBindingForScope:(NSString *)scope done:(void (^)(NSNumber *))done {
+  NSURL *url = [self bindingURLForScope:scope];
   dispatch_async([self bindingQueue], ^{
     NSDictionary *attrs = url ? [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:NULL] : nil;
     id raw = nil;
@@ -116,9 +107,8 @@ static BOOL LBCRows(id rows, NSNumber *uid, NSString *state) {
     dispatch_async(dispatch_get_main_queue(), ^{ done(uid); });
   });
 }
-+ (void)saveBindingForBase:(NSString *)base token:(NSString *)token userID:(NSNumber *)uid done:(void (^)(NSError *))done {
-  NSURL *url = [self bindingURLForBase:base token:token];
-  if (url) [NSUserDefaults.standardUserDefaults setObject:@{@"base":base, @"binding":url.lastPathComponent} forKey:@"LBMemosOfflineProfile"];
++ (void)saveOwnerBindingForScope:(NSString *)scope userID:(NSNumber *)uid done:(void (^)(NSError *))done {
+  NSURL *url = [self bindingURLForScope:scope];
   dispatch_async([self bindingQueue], ^{
     NSURL *directory = url.URLByDeletingLastPathComponent; NSFileManager *fm = NSFileManager.defaultManager;
     NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"version":@1, @"userID":uid} options:0 error:NULL];
@@ -127,9 +117,8 @@ static BOOL LBCRows(id rows, NSNumber *uid, NSString *state) {
     dispatch_async(dispatch_get_main_queue(), ^{ done(error); });
   });
 }
-+ (void)revokeBindingForBase:(NSString *)base token:(NSString *)token {
-  [self clearOfflineBinding];
-  NSURL *url = [self bindingURLForBase:base token:token]; if (!url) return;
++ (void)revokeOwnerBindingForScope:(NSString *)scope {
+  NSURL *url = [self bindingURLForScope:scope]; if (!url) return;
   dispatch_async([self bindingQueue], ^{ [NSFileManager.defaultManager removeItemAtURL:url error:NULL]; });
 }
 + (NSString *)fingerprint:(NSDictionary *)r {
@@ -157,6 +146,24 @@ static BOOL LBCRows(id rows, NSNumber *uid, NSString *state) {
     _files = [_root URLByAppendingPathComponent:@"originals" isDirectory:YES];
     _metadata = [_root URLByAppendingPathComponent:@"snapshot.json"];
   } return self;
+}
+- (NSURL *)initialPullReceipt {
+  return [self.root URLByAppendingPathComponent:@"initial-pull-complete"];
+}
+- (BOOL)initialPullComplete { return _initialPullComplete; }
+- (void)markInitialPullComplete:(void (^)(NSError *))done {
+  dispatch_async(self.io, ^{
+    NSError *error = [self prepare];
+    NSURL *receipt = [self initialPullReceipt];
+    if (!error && (![[NSData data] writeToURL:receipt options:NSDataWritingAtomic error:&error] || !LBCProtect(receipt))) {
+      error = error ?: LBCErr(@"无法保存首次同步记录");
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSError *finalError = [self lifecycleError] ?: error;
+      if (!finalError) self->_initialPullComplete = YES;
+      done(finalError);
+    });
+  });
 }
 - (NSError *)prepare {
   if (self.invalidated) return [self lifecycleError];
@@ -208,7 +215,8 @@ static BOOL LBCRows(id rows, NSNumber *uid, NSString *state) {
       NSURL *invalid = [self.files URLByAppendingPathComponent:[key stringByAppendingString:@".invalid"]];
       if (![NSFileManager.defaultManager fileExistsAtPath:invalid.path] && [a[NSFileType] isEqual:NSFileTypeRegular] && [a[NSFileSize] isEqual:r[@"size"]] && [a[NSFileSize] unsignedLongLongValue] <= LBCFileCap) [available addObject:key];
     }
-    dispatch_async(dispatch_get_main_queue(), ^{ NSError *finalError = [self lifecycleError] ?: error; if (!finalError) { self.snapshots = snapshot; self.validators = validators; self.available = available; } done(finalError); });
+    BOOL initialComplete = [[NSFileManager.defaultManager attributesOfItemAtPath:[self initialPullReceipt].path error:nil][NSFileType] isEqual:NSFileTypeRegular];
+    dispatch_async(dispatch_get_main_queue(), ^{ NSError *finalError = [self lifecycleError] ?: error; if (!finalError) { self->_initialPullComplete = initialComplete; self.snapshots = snapshot; self.validators = validators; self.available = available; } done(finalError); });
   });
 }
 - (void)commit:(NSDictionary *)states prune:(BOOL)prune done:(void (^)(NSError *))done {

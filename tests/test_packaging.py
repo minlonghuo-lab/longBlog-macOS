@@ -18,6 +18,7 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(p['CFBundleVersion'], '17')
         self.assertEqual(p['LSMinimumSystemVersion'], '14.0')
         self.assertFalse(p['NSAppTransportSecurity']['NSAllowsArbitraryLoads'])
+        self.assertEqual(p['CFBundleURLTypes'][0]['CFBundleURLSchemes'], ['com.huowenlong.longblog.inbox.auth'])
 
     def test_clean_universal_build(self):
         script = (ROOT / 'scripts/build.sh').read_text()
@@ -27,6 +28,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('codesign --verify --deep --strict', script)
         self.assertIn('hdiutil verify', script)
         self.assertIn('"$BUILD/CoreFixtures"', script)
+        self.assertIn('"$BUILD/AuthCoreFixtures"', script)
         self.assertIn('"$BUILD/EditorFixtures"', script)
 
     def test_actions_limits_permissions_and_real_smoke_test(self):

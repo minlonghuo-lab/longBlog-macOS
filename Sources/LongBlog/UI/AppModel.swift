@@ -65,12 +65,14 @@ func formattedISOBuildTime(_ raw: String?) -> String {
     @Published var errors: [String: String] = [:]
     @Published var successes: [String: String] = [:]
     var busy: Bool { !running.isEmpty }
+    private var requestEra = 0
     func run(_ key: String, _ operation: String, _ arguments: [String: Any] = [:], success: String? = nil, done: @escaping ([String: Any]) -> Void = { _ in }) {
         guard !running.contains(key) else { return }
         running.insert(key); errors[key] = nil; successes[key] = nil
+        let era = requestEra
         LBUIRequest(operation, arguments) { [weak self] result, error in
             // Core and bridge both guarantee main-queue completions.
-            guard let self = self else { return }
+            guard let self = self, self.requestEra == era else { return }
             self.running.remove(key)
             defer { self.drainIdleActions() }
             if let error = error { self.errors[key] = error.localizedDescription; return }
@@ -79,6 +81,12 @@ func formattedISOBuildTime(_ raw: String?) -> String {
         }
     }
     func clearMessages() { errors = [:]; successes = [:] }
+    func resetRequests() {
+        requestEra &+= 1
+        idleActions.removeAll()
+        running.removeAll()
+        clearMessages()
+    }
     private var idleActions: [() -> Void] = []
     /// Runs now, or right after the current requests finish (e.g. ⌘N while the list loads)
     /// instead of silently ignoring the command.
@@ -143,6 +151,16 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
     @Published var section: WorkspaceSection = .dashboard
     @Published var confirmation: PendingConfirmation?
     @Published var showingSettings = false
+    @Published private(set) var ownerSignedIn = false
+    @Published private(set) var ownerSubject = ""
+    @Published private(set) var ownerRepository = ""
+    @Published private(set) var ownerNeedsSignIn = false
+    @Published private(set) var ownerSignInBusy = false
+    @Published private(set) var ownerAuthError: String?
+    @Published private(set) var legacyCleanupPending = false
+    @Published private(set) var legacyCleanupBusy = false
+    private var ownerEra: UInt?
+    private var nextProfileRefresh = Date.distantPast
     @Published var showingReview = false
     @Published var showingCommandPalette = false
     @Published var showingShortcutsHelp = false
@@ -193,11 +211,20 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
             }
             return consumed ? nil : event
         }
+        commandObservers.append(NotificationCenter.default.addObserver(forName: .LBAuthSessionDidChange, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { AppModel.shared.updateOwnerSession() }
+        })
         commandObservers.append(
             NotificationCenter.default.addObserver(forName: Notification.Name("LBSyncDidChange"), object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { AppModel.shared.inbox.syncFromCore() }
             }
         )
+        commandObservers.append(NotificationCenter.default.addObserver(forName: .LBArticleOperationProgressDidChange, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                let app = AppModel.shared
+                app.posts.transferProgress = app.ownerSignedIn ? LBMdStore.shared().articleOperationProgress : nil
+            }
+        })
         commandObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name("LBWorkspaceFilesDidChange"), object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { AppModel.shared.posts.workspaceChanged() }
         })
@@ -225,6 +252,76 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
                 }
             }
         )
+    }
+
+    func restoreOwnerSession() {
+        updateOwnerSession()
+        cleanupLegacyCredentials()
+    }
+
+    private func updateOwnerSession() {
+        let auth = LBAuthSession.shared()
+        let active = auth.signedIn && !auth.reauthenticationRequired
+        let previous = ownerEra
+        let changed = previous != auth.identityEra || ownerSignedIn != active
+        ownerEra = auth.identityEra
+        ownerSignedIn = active
+        ownerNeedsSignIn = auth.reauthenticationRequired
+        ownerSubject = active ? auth.subject ?? "" : ""
+        ownerRepository = active ? auth.repository ?? "" : ""
+        if changed, previous != nil {
+            LBResetOwnerServices()
+            resetConnectionViews()
+        }
+        if active, changed {
+            ownerAuthError = nil
+            refreshIfNeeded()
+            if NSApp.isActive { refreshOwnerProfile() }
+        }
+        if changed { LBDraftCloud.shared.setForeground(active && NSApp.isActive) }
+    }
+
+    func refreshOwnerProfile() {
+        guard ownerSignedIn, Date() >= nextProfileRefresh else { return }
+        nextProfileRefresh = Date().addingTimeInterval(60)
+        LBAuthSession.shared().refreshProfile(completion: nil)
+        LBUIRequest("inbox.pollIfUnlocked", [:]) { _, _ in }
+    }
+
+    func signInWithGitHub() {
+        guard !ownerSignInBusy, !ownerSignedIn, let window = AlertHost.window else { return }
+        ownerSignInBusy = true
+        ownerAuthError = nil
+        LBAuthSession.shared().signIn(from: window) { [weak self] error in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.ownerSignInBusy = false
+                if let error, (error as NSError).code != 1001 { self.ownerAuthError = error.localizedDescription }
+                self.updateOwnerSession()
+            }
+        }
+    }
+
+    func signOutOwner() {
+        guard ownerSignedIn, !connectionLocked else { return }
+        let signOut = {
+            self.nextProfileRefresh = .distantPast
+            LBAuthSession.shared().signOutLocally()
+            self.updateOwnerSession()
+        }
+        if dirtyNames.isEmpty { signOut() }
+        else {
+            confirm("退出当前账号？", "\(dirtyNames.joined(separator: "、"))中有未保存的编辑。", button: "放弃编辑并退出", destructive: true, action: signOut)
+        }
+    }
+
+    func cleanupLegacyCredentials(interactive: Bool = false) {
+        guard !legacyCleanupBusy else { return }
+        legacyCleanupBusy = true
+        LBUIRequest("settings.cleanupLegacy", ["interactive": interactive]) { [weak self] result, _ in
+            self?.legacyCleanupBusy = false
+            self?.legacyCleanupPending = (result?["complete"] as? Bool) != true
+        }
     }
 
     var connectionLocked: Bool {
@@ -288,15 +385,21 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
     }
 
     func resetConnectionViews() {
-        posts.checkID = UUID(); posts.nextCheck = .distantPast
+        let services: [ServiceModel] = [dashboard, posts, inbox, memos, configuration]
+        services.forEach { $0.resetRequests() }
+        showingReview = false; showingCommandPalette = false; focusMode = false
+        posts.checkID = UUID(); posts.nextCheck = .distantPast; posts.transferProgress = nil
         configuration.checkID = UUID(); configuration.nextCheck = .distantPast
         memos.checkID = UUID(); memos.nextCheck = .distantPast; memos.more = false
         posts.resetBuffer(); posts.articles = []; posts.staged = []; posts.loaded = false; posts.clearMessages()
         inbox.setActiveSession(nil)
         inbox.pendingSelectID = nil
+        inbox.clearArchivedSnapshots()
         inbox.sessions = []; inbox.messages = []; inbox.selected = nil; inbox.contact = nil; inbox.reply = ""; inbox.failedReply = nil; inbox.loaded = false; inbox.unread = 0; inbox.lastSync = nil; inbox.clearMessages()
-        memos.assign(nil); memos.items = []; memos.editing = false; memos.loaded = false; memos.username = ""; memos.clearMessages()
-        configuration.baseline = ""; configuration.sha = ""; configuration.values = [:]; configuration.baselineValues = [:]; configuration.sections = []; configuration.search = ""; configuration.clearMessages()
+        memos.clearAccount()
+        configuration.baseline = ""; configuration.sha = ""; configuration.head = ""; configuration.repository = ""
+        configuration.values = [:]; configuration.baselineValues = [:]; configuration.sections = []
+        configuration.search = ""; configuration.preview = ""; configuration.showingPreview = false; configuration.clearMessages()
         dashboard.invalidate(); dashboard.clearMessages()
     }
 
@@ -349,6 +452,7 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
 
     func openInboxSession(_ sessionID: String?) {
         if showingCommandPalette { showingCommandPalette = false }
+        guard ownerSignedIn else { navigate(.inbox); showingSettings = true; return }
         guard let sessionID = sessionID, !sessionID.isEmpty else {
             navigate(.inbox)
             return
@@ -383,6 +487,7 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
 
     // Editors are retained across section switches. Selection changes are separately confirmed.
     func refreshIfNeeded() {
+        guard ownerSignedIn else { return }
         // Also pre-load local posts count silently once so sidebar badge & ⌘K search work immediately.
         if !posts.loaded && !posts.busy { posts.openLocal() }
         switch section {
@@ -398,7 +503,7 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
     }
 
     func checkVisibleSection() {
-        guard NSApp.isActive, !showingSettings, !showingReview, confirmation == nil,
+        guard ownerSignedIn, NSApp.isActive, !showingSettings, !showingReview, confirmation == nil,
               !ProcessInfo.processInfo.arguments.contains("--smoke-test") else { return }
         switch section {
         case .dashboard: if !dashboard.data.isEmpty { dashboard.verifyIfNeeded() }
@@ -408,13 +513,14 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
         default: break
         }
     }
-    func newArticle() { navigate(.posts); posts.newArticle() }
-    func newMemo() { navigate(.memos); memos.newMemo() }
+    func newArticle() { navigate(.posts); if ownerSignedIn { posts.newArticle() } else { showingSettings = true } }
+    func newMemo() { navigate(.memos); if ownerSignedIn { memos.newMemo() } else { showingSettings = true } }
     func save() {
         switch section { case .posts: posts.save(); case .memos: memos.save(); case .configuration: configuration.review(); default: break }
     }
     func review() { navigate(.posts); posts.review() }
     func refresh() {
+        guard ownerSignedIn else { return }
         switch section {
         case .dashboard: dashboard.refresh()
         case .posts: posts.refresh(autoSelectFirst: posts.draft.id.isEmpty)
@@ -520,6 +626,14 @@ enum WorkspaceSection: String, CaseIterable, Identifiable {
         guard !Self.activeTextInputHasMarkedText,
               confirmation == nil, NSApp.modalWindow == nil, NSApp.keyWindow?.sheetParent == nil,
               NSApp.mainWindow?.attachedSheet == nil else { return }
+        if !ownerSignedIn {
+            switch name {
+            case "newArticle", "newMemo", "save", "review", "syncArticles", "editArticle", "aiAssistant":
+                showingSettings = true
+                return
+            default: break
+            }
+        }
         switch name {
         case "newArticle": newArticle()
         case "newMemo": newMemo()
@@ -655,6 +769,7 @@ struct PostDraft: Equatable {
 }
 
 @MainActor final class PostsModel: ServiceModel {
+    @Published var transferProgress: [String: Any]?
     @Published var articles: [DataRow] = []
     @Published var staged: [[String: Any]] = []
     @Published var draft = PostDraft() {
@@ -908,6 +1023,7 @@ struct PostDraft: Equatable {
 @MainActor final class InboxModel: ServiceModel {
     @Published var sessions: [DataRow] = []
     @Published var messages: [DataRow] = []
+    @Published private(set) var loadingMessages = false
     @Published var selected: DataRow?
     @Published var archived = false
     @Published var loaded = false
@@ -934,7 +1050,7 @@ struct PostDraft: Equatable {
 
     private var workspaceHasFocus = false
     private var visibleConversation: Bool {
-        workspaceHasFocus && AppModel.shared.section == .inbox && !archived
+        AppModel.shared.ownerSignedIn && workspaceHasFocus && AppModel.shared.section == .inbox && !archived
     }
 
     func workspaceFocusChanged(_ focused: Bool, reload: Bool = true) {
@@ -956,14 +1072,29 @@ struct PostDraft: Equatable {
             guard let self = self, let result = result else { return }
             self.unread = (result["unread"] as? NSNumber)?.intValue ?? 0
             if let syncDate = result["lastSync"] as? Date { self.lastSync = syncDate }
-            if !self.archived, let rawRows = result["rows"] {
+            if let rawRows = result["rows"] {
                 let updated = rows(rawRows)
-                if !updated.isEmpty || self.loaded {
+                if self.lastSync != nil || !updated.isEmpty {
+                    self.cachedSessionsByArchive[false] = updated
+                    self.cachedLoadedByArchive[false] = true
+                }
+                guard !self.archived else { return }
+                if !updated.isEmpty || self.loaded || self.lastSync != nil {
                     self.sessions = updated
+                    if !updated.isEmpty { self.loaded = true }
                     if let selected = self.selected, let refreshed = updated.first(where: { $0.id == selected.id }) {
                         self.selected = refreshed
                         if self.visibleConversation, refreshed.number("lastUserSequence") > selected.number("lastUserSequence") {
                             self.loadMessages()
+                        }
+                    } else if self.selected == nil && AppModel.shared.section == .inbox {
+                        if let wanted = self.pendingSelectID {
+                            if let hit = updated.first(where: { $0.id == wanted }) {
+                                self.pendingSelectID = nil
+                                self.select(hit)
+                            }
+                        } else if let first = updated.first {
+                            self.select(first)
                         }
                     }
                 }
@@ -972,7 +1103,19 @@ struct PostDraft: Equatable {
     }
 
     private var cachedSessionsByArchive: [Bool: [DataRow]] = [:]
+    func clearArchivedSnapshots() {
+        cachedSessionsByArchive.removeAll()
+        cachedLoadedByArchive.removeAll()
+        listRevision = UUID(); selectionRevision = UUID()
+        loadingMessages = false; messageCursor = 0
+        archived = false
+    }
     private var cachedLoadedByArchive: [Bool: Bool] = [:]
+    var activeCount: Int? {
+        if loaded && !archived { return sessions.count }
+        return cachedLoadedByArchive[false] == true ? cachedSessionsByArchive[false]?.count : nil
+    }
+
 
     func refresh(more: Bool = false) {
         var args: [String: Any] = [:]
@@ -1023,6 +1166,7 @@ struct PostDraft: Equatable {
             self.failedReply = nil
             self.contact = nil
             self.selectionRevision = UUID()
+            self.loadingMessages = false
             self.archiveCursor = ""
             self.sessions = self.cachedSessionsByArchive[value] ?? []
             self.loaded = self.cachedLoadedByArchive[value] ?? false
@@ -1035,11 +1179,12 @@ struct PostDraft: Equatable {
     }
 
     func select(_ row: DataRow) {
-        guard !busy, selected?.id != row.id else { return }
+        guard !running.contains("reply"), !running.contains("deleteArchive"), selected?.id != row.id else { return }
         let action = {
             self.selected = row; self.messages = []; self.reply = ""
             self.failedReply = nil; self.contact = nil; self.messageCursor = 0
             self.selectionRevision = UUID()
+            self.loadingMessages = false
             if AppModel.shared.section == .inbox && !self.archived { self.setActiveSession(row.id) }
             self.loadMessages()
         }
@@ -1047,20 +1192,44 @@ struct PostDraft: Equatable {
     }
 
     func loadMessages() {
-        guard let selected = selected else { return }
+        guard !loadingMessages, AppModel.shared.ownerSignedIn, let selected else { return }
         let revision = selectionRevision
-        run("messages", "inbox.messages", ["id": selected.id, "archived": archived, "cursor": messageCursor]) { result in
-            guard self.selectionRevision == revision else { return }
-            let incoming = rows(result["rows"])
-            let existing = Set(self.messages.map(\.id))
-            self.messages += incoming.filter { !existing.contains($0.id) }
-            self.messages.sort { $0.number("sequence") < $1.number("sequence") }
-            self.messageCursor = (result["cursor"] as? NSNumber)?.intValue ?? self.messageCursor
-            if self.visibleConversation,
-               let maxVisitorSeq = self.messages.filter({ $0.flag("visitor") }).map({ Int($0.number("sequence")) }).max(),
-               maxVisitorSeq > 0 {
-                self.run("read", "inbox.read", ["id": selected.id, "sequence": maxVisitorSeq])
+        let args: [String: Any] = ["id": selected.id, "archived": archived]
+        loadingMessages = true
+        errors["messages"] = nil
+        func refresh() {
+            var current = args
+            current["cursor"] = messageCursor
+            LBUIRequest("inbox.messages", current) { [weak self] result, error in
+                guard let self, self.selectionRevision == revision, AppModel.shared.ownerSignedIn else { return }
+                self.loadingMessages = false
+                if let error {
+                    self.errors["messages"] = error.localizedDescription
+                    if [404, 410].contains((error as NSError).code) { self.messages = []; self.messageCursor = 0 }
+                    return
+                }
+                if let result { self.applyMessageSnapshot(result, sessionID: selected.id) }
             }
+        }
+        if messageCursor > 0 { refresh(); return }
+        LBUIRequest("inbox.cachedMessages", args) { [weak self] result, _ in
+            guard let self, self.selectionRevision == revision, AppModel.shared.ownerSignedIn else { return }
+            if let result { self.applyMessageSnapshot(result, sessionID: selected.id) }
+            refresh()
+        }
+    }
+
+    private func applyMessageSnapshot(_ result: [String: Any], sessionID: String) {
+        let incoming = rows(result["rows"])
+        let existing = Set(messages.map(\.id))
+        let newRows = incoming.filter { !existing.contains($0.id) }
+        if !newRows.isEmpty {
+            messages = (messages + newRows).sorted { $0.number("sequence") < $1.number("sequence") }
+        }
+        if let cursor = (result["cursor"] as? NSNumber)?.intValue, cursor != messageCursor { messageCursor = cursor }
+        if visibleConversation,
+           let maxVisitor = incoming.filter({ $0.flag("visitor") }).map({ Int($0.number("sequence")) }).max(), maxVisitor > 0 {
+            LBUIRequest("inbox.read", ["id": sessionID, "sequence": maxVisitor]) { _, _ in }
         }
     }
 
@@ -1127,6 +1296,8 @@ struct PostDraft: Equatable {
     @Published var loaded = false
     @Published var search = ""
     @Published var username = ""
+    @Published var initialMemoTotal = 0
+    @Published var initialMemoCompleted = 0
     @Published var cacheTotal = 0
     @Published var cacheCompleted = 0
     @Published var cacheFailed = 0
@@ -1153,9 +1324,14 @@ struct PostDraft: Equatable {
         if isDirty { AppModel.shared.confirm("放弃说说编辑？", "未保存的正文和附件关联将被丢弃。已上传到服务端的孤立附件不会被自动删除。", button: "放弃编辑", destructive: true, action: action) } else { action() }
     }
     func newMemo() { discardThen { self.assign(nil); self.archived = false } }
-    func select(_ row: DataRow) { guard row.id != selectedID else { return }; discardThen { self.assign(row.data) } }
+    func select(_ row: DataRow) { guard row.text("visibility") == "PUBLIC", row.id != selectedID else { return }; discardThen { self.assign(row.data) } }
     private var cachedRowsByArchive: [Bool: [DataRow]] = [:]
     private var cachedLoadedByArchive: [Bool: Bool] = [:]
+    var publicTimelineCount: Int? {
+        if loaded && !archived { return items.count }
+        return cachedRowsByArchive[false]?.count
+    }
+
 
     func setArchived(_ value: Bool) {
         guard archived != value else { return }
@@ -1177,6 +1353,7 @@ struct PostDraft: Equatable {
             }
         }
     }
+    @Published private(set) var checkingFeed = false
     var nextCheck = Date.distantPast
     var checkID = UUID()
     private var state: String { archived ? "ARCHIVED" : "NORMAL" }
@@ -1185,11 +1362,14 @@ struct PostDraft: Equatable {
         attachmentAccount = UUID(); previewAttachment = nil
         localResourceURLs = [:]; loadingResourceKeys = []
         cachedRowsByArchive = [:]; cachedLoadedByArchive = [:]
+        initialMemoTotal = 0; initialMemoCompleted = 0
         cacheTotal = 0; cacheCompleted = 0; cacheFailed = 0; cacheRunning = false; cacheVersion &+= 1
-        checkID = UUID(); nextCheck = .distantPast; items = []; loaded = false
+        checkID = UUID(); nextCheck = .distantPast; items = []; loaded = false; checkingFeed = false
         username = ""; assign(nil); editing = false; more = false
     }
     func receiveCacheProgress(_ info: [String: Any]) {
+        initialMemoTotal = info["initialTotal"] as? Int ?? 0
+        initialMemoCompleted = info["initialCompleted"] as? Int ?? 0
         cacheTotal = (info["total"] as? NSNumber)?.intValue ?? cacheTotal
         cacheCompleted = (info["completed"] as? NSNumber)?.intValue ?? cacheCompleted
         cacheFailed = (info["failed"] as? NSNumber)?.intValue ?? cacheFailed
@@ -1234,10 +1414,11 @@ struct PostDraft: Equatable {
         }
     }
     private func display(_ list: [[String: Any]]) {
-        let parsed = rows(list)
+        let publicList = list.filter { ($0["visibility"] as? String) == "PUBLIC" }
+        let parsed = rows(publicList)
         cachedRowsByArchive[archived] = parsed
         cachedLoadedByArchive[archived] = true
-        let changed = !(items.map(\.data) as NSArray).isEqual(to: list)
+        let changed = !(items.map(\.data) as NSArray).isEqual(to: publicList)
         if changed { items = parsed }
         loaded = true; more = false
         guard !isDirty, !busy else { return }
@@ -1257,7 +1438,7 @@ struct PostDraft: Equatable {
         if cachedRowsByArchive[otherArchive] == nil {
             LBUIRequest("memos.cached", ["state": otherState]) { [weak self] res, _ in
                 guard let self, let list = res?["rows"] as? [[String: Any]] else { return }
-                self.cachedRowsByArchive[otherArchive] = rows(list)
+                self.cachedRowsByArchive[otherArchive] = rows(list.filter { ($0["visibility"] as? String) == "PUBLIC" })
                 self.cachedLoadedByArchive[otherArchive] = true
             }
         }
@@ -1269,8 +1450,10 @@ struct PostDraft: Equatable {
         }
     }
     private func check(manual: Bool, id: UUID) {
+        checkingFeed = true
         LBUIRequest("memos.check", ["state": state, "manual": manual]) { result, error in
             guard self.checkID == id else { return }
+            self.checkingFeed = false
             if let error {
                 if (error as NSError).code == 401 {
                     self.items = []; self.loaded = false; self.assign(nil); self.editing = false; self.username = ""
@@ -1302,7 +1485,19 @@ struct PostDraft: Equatable {
         if let original = original { args["original"] = original }
         let visibilityName = visibility == "PUBLIC" ? "公开" : visibility == "PROTECTED" ? "登录可见" : "仅自己"
         AppModel.shared.confirm(original == nil ? "创建说说？" : "保存说说？", "可见性：\(visibilityName)；附件：\(resources.count) 个。客户端会检查远端原记录，但 legacy API 不具备原子 CAS。", button: "保存到 Memos") {
-            self.run("save", "memos.save", args, success: "说说已保存到 Memos。") { self.assign($0); self.load() }
+            self.run("save", "memos.save", args, success: "说说已保存到 Memos。") { self.selectSavedPublicMemo($0); self.load() }
+        }
+    }
+    private func selectSavedPublicMemo(_ row: [String: Any]) {
+        if row["visibility"] as? String == "PUBLIC" {
+            assign(row)
+        } else {
+            let id = (row["id"] as? NSNumber)?.stringValue
+            items.removeAll { $0.id == id }
+            cachedRowsByArchive[false]?.removeAll { $0.id == id }
+            cachedRowsByArchive[true]?.removeAll { $0.id == id }
+            assign(nil)
+            editing = false
         }
     }
     func update(_ fields: [String: Any], title: String, target: [String: Any]? = nil) {
@@ -1311,7 +1506,7 @@ struct PostDraft: Equatable {
         if targetID == selectedID && isDirty { errors["update"] = "请先保存或放弃正文修改，再执行此操作。"; return }
         AppModel.shared.confirm(title, "仅修改当前说说；不会自动重试结果未知的写入。", button: title) {
             self.run("update", "memos.update", ["original": targetRow, "fields": fields], success: "说说状态已更新。") { updated in
-                if self.selectedID == targetID { self.assign(updated) }
+                if self.selectedID == targetID { self.selectSavedPublicMemo(updated) }
                 self.load()
             }
         }
@@ -1398,7 +1593,7 @@ struct PostDraft: Equatable {
         nextCheck = Date().addingTimeInterval(60)
         let id = UUID(); checkID = id
         func check() {
-            LBUIRequest("env.load", ["sha": sha, "silent": true]) { result, error in
+            LBUIRequest("env.load", ["sha": sha, "head": head]) { result, error in
                 guard id == self.checkID, !self.isDirty, !self.busy, !self.showingPreview else { return }
                 if let error {
                     if self.baseline.isEmpty { self.errors["load"] = error.localizedDescription }
@@ -1415,9 +1610,9 @@ struct PostDraft: Equatable {
             check()
         }
     }
-    private var localProjection = false
     @Published var baseline = ""
     @Published var sha = ""
+    @Published var head = ""
     @Published var repository = ""
     @Published var sections: [DataRow] = []
     @Published var values: [String: String] = [:]
@@ -1436,7 +1631,7 @@ struct PostDraft: Equatable {
         if let base = baselineValues[key] { values[key] = base }
     }
     func apply(_ result: [String: Any]) {
-        localProjection = result["localProjection"] as? Bool ?? false
+        head = result["head"] as? String ?? ""
         baseline = result["text"] as? String ?? ""; sha = result["sha"] as? String ?? ""; repository = result["repo"] as? String ?? ""
         values = result["values"] as? [String: String] ?? [:]; baselineValues = values
         sections = (result["sections"] as? [[String: Any]] ?? []).enumerated().map { index, value in
@@ -1448,7 +1643,7 @@ struct PostDraft: Equatable {
         guard !busy else { return }
         let action = {
             self.checkID = UUID()
-            self.run("load", "env.load", ["sha": self.isDirty ? "" : self.sha]) { result in
+            self.run("load", "env.load", ["sha": self.isDirty ? "" : self.sha, "head": self.head]) { result in
                 if result["unchanged"] == nil { self.apply(result) }
             }
         }
@@ -1461,7 +1656,7 @@ struct PostDraft: Equatable {
         }
     }
     func arguments() -> [String: Any] {
-        ["text": baseline, "values": values, "sha": sha, "repo": repository, "localProjection": localProjection, "baselineValues": baselineValues]
+        ["text": baseline, "values": values, "sha": sha, "head": head, "repo": repository]
     }
     func review() {
         guard isDirty, !busy else { return }

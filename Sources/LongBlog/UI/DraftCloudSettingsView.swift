@@ -6,6 +6,8 @@ struct DraftCloudSettingsView: View {
     @State private var detail = LBDraftCloud.shared.statusDetail
     @State private var lastSync = LBDraftCloud.shared.lastSync
     @State private var syncing = LBDraftCloud.shared.syncing
+    @State private var inspected = LBDraftCloud.shared.inspectedDrafts
+    @State private var total = LBDraftCloud.shared.totalDrafts
     @State private var enabled = LBDraftCloud.shared.enabled
     @State private var folderName = LBDraftCloud.shared.folderName
     @State private var folderError: String?
@@ -31,6 +33,9 @@ struct DraftCloudSettingsView: View {
                 }
                 .accessibilityHidden(true)
                 Text(status).font(.title2.weight(.semibold))
+                if syncing {
+                    WorkspaceTransferProgress(title: total > 0 ? "核对草稿" : "正在同步草稿", completed: Int(inspected), total: Int(total))
+                }
                 Text(detail).font(.callout).foregroundStyle(Color.blogMuted)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -91,6 +96,8 @@ struct DraftCloudSettingsView: View {
             detail = cloud.statusDetail
             lastSync = cloud.lastSync
             syncing = cloud.syncing
+            inspected = cloud.inspectedDrafts
+            total = cloud.totalDrafts
             enabled = cloud.enabled
             folderName = cloud.folderName
         }

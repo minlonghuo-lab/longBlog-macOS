@@ -11,7 +11,7 @@
 - [安装和首次配置](docs/INSTALL.md)
 - iOS 来源：[minlonghuo-lab/longBlog-iOS](https://github.com/minlonghuo-lab/longBlog-iOS)（与 iOS 本地优先缓存、暂存撤销与凭据策略对齐）
 
-打开下载的 DMG，将 `longBlog.app` 拖入「应用程序」，然后从「应用程序」启动。首次使用可按 `⌘,` 打开连接设置。
+打开下载的 DMG，将 `longBlog.app` 拖入「应用程序」，然后从「应用程序」启动。首次使用点击「使用 GitHub 登录」。同一站长账号关联文章、站点配置、留言与说说。
 
 ## 界面与技术路线
 
@@ -25,7 +25,7 @@
 | --- | --- | --- |
 | 窗口、导航、工具栏、表单、菜单栏 | SwiftUI + AppKit (`NSHostingController` / `NavigationSplitView`) | 原生 Mac 统一透明顶栏（去除顶部悬停发亮条）、AppKit 隔离容器 + GPU `CATransition` 无闪切页、丝滑侧栏收起、菜单栏快捷面板与右上角 `?` 快捷键指南 |
 | 交互控件与材质分层 | macOS 26+ 原生 Liquid Glass + macOS 14–15 暖色回退 | 顶栏、暖桃/暖灰原生玻璃按钮（`.glassProminent` / `.glass`）、同心圆角可按住拖动分段胶囊、暖棕胶囊搜索框与全站交互小手光标；正文、编辑器、行号栏、缩略图与卡片保持实底 |
-| 文章、GitHub、dotenv、Memos、留言 | Objective-C + Foundation | 复用原有协议、本地优先缓存与事务防护，通过 macOS 钥匙串保存令牌，并静默读取可访问的凭据 |
+| 文章、GitHub、dotenv、Memos、留言 | Objective-C + Foundation | 复用原有协议、本地优先缓存与事务防护，通过统一管理网关访问服务，登录会话保存在 macOS 钥匙串 |
 | 编辑器与离线阅读器 | AppKit `NSTextView` + 常驻复用 `WKWebView` | 行号标尺严格裁切、增量语法高亮；阅读器首帧同步注入主题、零白闪切换、离线渲染 Markdown/KaTeX/Mermaid |
 | AI 写作辅助 | Swift concurrency + URLSession | 流式预览、取消、超时和大小上限；手动核对后应用 |
 | 打包 | Apple clang / swiftc / lipo / hdiutil | 不依赖第三方工程生成器，直接产出 `arm64 + x86_64` 通用 `.app` 与 DMG |
@@ -122,9 +122,9 @@ open build/longBlog.app
 
 ## 安全与验收边界
 
-- 独立 Bundle ID：`com.huowenlong.longblog.macos`；令牌保存在 macOS 登录钥匙串中。应用静默读写凭据。若钥匙串已锁定，需先解锁；若升级后旧项目无法读取，可在连接设置重新填写对应令牌。
+- 独立 Bundle ID 为 `com.huowenlong.longblog.macos`。升级后会清理此 App 的旧 GitHub、留言和 Memos 凭证。若系统拦截删除，可在「个人设置」授权清理并重试。
 - 当前为非 App Sandbox 桌面应用；选择目录不是隔离整个进程权限的安全沙盒。阅读器仍单独执行路径/导航限制（`O_NOFOLLOW`、符号链接逃逸拦截与严格 CSP）。
-- GitHub Token、Owner Key、Memos Token、AI Key 不存进普通 `UserDefaults`、源码或构建日志。
+- GitHub 统一登录会话和可选 AI 服务的 API Key 保存在 macOS 登录钥匙串。
 - WKWebView 使用临时数据存储、CSP、内容清洗及受控资源 scheme；外部 HTTPS 链接只在用户点击时交给系统。
 - 本仓库不包含真实服务凭据、后端、自动部署服务或第三方远程脚本。
 - CI 不是端到端私人服务验收：没有使用用户数据执行文章发布、留言回复、Memos 编辑/删除或 `.env` 提交。

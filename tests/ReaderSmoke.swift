@@ -297,7 +297,7 @@ private final class ReaderSmokeRunner {
 
     private static let checkKeys = [
         "rendererPresent", "table", "math", "katexFontLoaded", "mermaidImage", "diagramSource",
-        "tail", "localPNG", "symlinkDenied", "noAuthorScripts", "noAuthorEvents",
+        "calloutVariants", "calloutContent", "calloutIcon", "ordinaryQuotes", "tail", "localPNG", "symlinkDenied", "noAuthorScripts", "noAuthorEvents",
         "noForbiddenNodes", "noRemoteImages", "noRemoteResources", "renderComplete"
     ]
 
@@ -310,6 +310,8 @@ private final class ReaderSmokeRunner {
     const diagram = c.querySelector('img.mermaid-image');
     const status = document.getElementById('reader-status');
     const fonts = document.fonts ? Array.from(document.fonts) : [];
+    const note = c.querySelector('aside.admonition.note');
+    const icon = note?.querySelector('.reader-callout-icon');
     const blocked = Array.from(c.querySelectorAll('.blocked-resource'));
     const unmapped = label => blocked.some(node => node.textContent.startsWith('图片未加载') && node.textContent.includes(label));
     const unavailable = label => blocked.some(node => node.textContent === '本地图片不可用：' + label);
@@ -335,6 +337,17 @@ private final class ReaderSmokeRunner {
       katexFontLoaded: fonts.some(font => /KaTeX/.test(font.family) && font.status === 'loaded'),
       mermaidImage: !!diagram && diagram.complete && diagram.naturalWidth > 0 && diagram.src.startsWith('data:image/svg+xml'),
       diagramSource: !!c.querySelector('details pre code.language-mermaid'),
+      calloutVariants: ['note','tip','important','caution','warning'].every(kind =>
+          c.querySelector('aside.admonition.'+kind)?.getAttribute('role') === 'note'),
+      calloutContent: note?.querySelector('strong')?.textContent === '重点' &&
+          note?.querySelector('li')?.textContent === '保留列表' &&
+          !note.textContent.includes('[!NOTE]') &&
+          c.querySelector('aside.admonition.warning')?.textContent.includes('HTML 提示块'),
+      calloutIcon: icon?.getAttribute('aria-hidden') === 'true' && note.getAttribute('aria-label') === '提示' &&
+          fonts.some(font => font.family === 'ReaderCalloutIcons' && font.status === 'loaded') &&
+          getComputedStyle(icon,'::before').content.includes('\ueb21'),
+      ordinaryQuotes: [...c.querySelectorAll('blockquote')].some(quote => quote.textContent.includes('普通引用')) &&
+          c.querySelector('code:not([class])')?.textContent === '[!NOTE]',
       tail: c.textContent.includes('READER_SMOKE_TAIL_7F1'),
       localPNG: !!local && local.complete && local.naturalWidth === 2 &&
                 /^lbmac-resource:\/\/article-[a-f0-9-]+\/assets\/pixel\.png$/.test(local.src),
@@ -352,6 +365,26 @@ private final class ReaderSmokeRunner {
 
     private static let fixture = #"""
     # Native WebKit custom-scheme smoke
+
+    > [!NOTE]
+    > **重点**继续排版。
+    >
+    > - 保留列表
+
+    > [!TIP]
+    > 建议提示块。
+
+    > [!IMPORTANT]
+    > 重要提示块。
+
+    > [!CAUTION]
+    > 注意提示块。
+
+    <blockquote><p>[!WARNING]</p><p>HTML 提示块。</p></blockquote>
+
+    > 普通引用。
+
+    行内代码 `[!NOTE]` 保留原文。
 
     | Feature | Expected |
     | --- | --- |

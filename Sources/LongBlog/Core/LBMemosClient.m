@@ -1,4 +1,5 @@
 #import "LBMemos.h"
+#import "LBAuth.h"
 #import "LBMemosCache.h"
 #import "LBMemosDiskCache.h"
 #import <CommonCrypto/CommonDigest.h>
@@ -101,6 +102,7 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
 
 @interface LBMemosTransfer : NSObject
 @property NSUInteger generation;
+@property NSUInteger authEra;
 @property NSUInteger epoch;
 @property BOOL mutation;
 @property BOOL download;
@@ -137,7 +139,8 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, LBMemosTransfer *> *transfers;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *ownedResourceIDs;
 @property (nonatomic, strong) NSMutableSet<NSURL *> *temporaryFiles;
-@property BOOL keychainFailed;
+@property NSUInteger observedAuthEra;
+@property (nonatomic, copy) NSString *observedOwnerScope;
 @property (nonatomic, readwrite) BOOL authenticationRequired;
 @property LBMemosDiskCache *diskCache;
 @property NSMutableDictionary<NSString *, LBMemosCachedDownload *> *cacheDownloads;
@@ -153,7 +156,9 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
 @property BOOL cacheBindingAttempted;
 @property NSMutableSet<NSString *> *cacheCompleted;
 @property BOOL cacheLoaded;
+- (void)handleRejectedBearer:(NSString *)bearer;
 - (void)cacheLoadBoundIdentity;
+@property (nonatomic) BOOL initialMemosReconciled;
 - (void)cacheIndexResources;
 - (void)cacheNotify;
 - (void)cachePump;
@@ -162,59 +167,43 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
 @end
 
 @implementation LBMemosClient
-@synthesize baseURL = _baseURL;
 + (instancetype)shared { static LBMemosClient *client; static dispatch_once_t once; dispatch_once(&once, ^{ client = [self new]; }); return client; }
 - (instancetype)init {
   if ((self = [super init])) {
-    _baseURL = [[NSUserDefaults.standardUserDefaults stringForKey:@"LBMemosBaseURL"] ?: @"https://shuoshuo.ssaw.top" copy];
     _transfers = [NSMutableDictionary dictionary]; _ownedResourceIDs = [NSMutableSet set]; _temporaryFiles = [NSMutableSet set]; _generation = 1;
     _cacheDownloads = [NSMutableDictionary dictionary]; _cacheResources = [NSMutableDictionary dictionary];
     _cacheFailures = [NSMutableSet set]; _cacheCompleted = [NSMutableSet set]; _cacheVerifiedStates = [NSMutableDictionary dictionary];
-
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(ownerSessionDidChange:)
+                                               name:LBAuthSessionDidChangeNotification object:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{ [self ownerSessionDidChange:nil]; });
   } return self;
 }
-- (NSString *)baseURL { return LBOnMain(^id{ return self->_baseURL; }); }
-- (void)setBaseURL:(NSString *)value {
-  // A changed origin must never inherit the old origin's credential.
-  LBOnMain(^id{ NSString *base = LBBase(value) ?: @"";
-    if (![self->_baseURL isEqual:base]) [self configureBaseURL:base token:nil];
-    return nil;
-  });
-}
-- (BOOL)configureBaseURL:(NSString *)base token:(NSString *)token {
-  return [LBOnMain(^id{
-    NSString *normalized = LBBase([base stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
-    NSString *key = [token ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!normalized || [key rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return @NO;
-    if (![self->_baseURL isEqual:normalized] || ![([LBKeychain get:@"memos-token"] ?: @"") isEqual:key]) [LBMemosDiskCache clearOfflineBinding];
-    [LBKeychain set:key account:@"memos-token"];
-    if (![([LBKeychain get:@"memos-token"] ?: @"") isEqual:key]) { self.keychainFailed = YES; return @NO; }
-    // Both values are committed BEFORE any synchronous reset observer runs.
-    self->_baseURL = [normalized copy];
-    [NSUserDefaults.standardUserDefaults setObject:normalized forKey:@"LBMemosBaseURL"];
-    self.keychainFailed = NO; self.authenticationRequired = NO;
-    [self reset]; return @YES;
-  }) boolValue];
-}
-- (NSString *)token { return LBOnMain(^id{ return [LBKeychain get:@"memos-token"]; }); }
-- (void)setToken:(NSString *)value {
-  LBOnMain(^id{
-    NSString *t = LBString(value) ? [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
-    NSString *old = [LBKeychain get:@"memos-token"] ?: @"";
-    if (![old isEqual:t] || self.keychainFailed) {
-      [LBMemosDiskCache clearOfflineBinding];
-      [LBKeychain set:t account:@"memos-token"];
-      self.keychainFailed = ![([LBKeychain get:@"memos-token"] ?: @"") isEqual:t];
-      self.authenticationRequired = NO;
-      [self reset];
-    } return nil;
-  });
-}
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (NSString *)baseURL { return LBBase(LBAuthSession.shared.memosInstanceID) ?: @""; }
 - (BOOL)configured {
-  return [LBOnMain(^id{
-    NSString *t = [LBKeychain get:@"memos-token"];
-    return @(LBBase(self->_baseURL) != nil && t.length > 0 && [t rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound && !self.keychainFailed);
-  }) boolValue];
+  LBAuthSession *auth = LBAuthSession.shared;
+  return [auth hasCapability:@"memos.owner"] && self.baseURL.length && LBBase(auth.gatewayOrigin) != nil;
+}
+- (NSString *)ownerScope {
+  LBAuthSession *auth = LBAuthSession.shared;
+  if (!self.configured || !auth.siteID.length || !auth.subject.length) return nil;
+  NSArray *identity = @[auth.gatewayOrigin, auth.siteID, auth.subject, self.baseURL, auth.memosUserID ?: NSNull.null];
+  NSData *encoded = [NSJSONSerialization dataWithJSONObject:identity options:0 error:NULL];
+  return encoded ? [[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding] : nil;
+}
+- (void)ownerSessionDidChange:(NSNotification *)notification {
+  LB_MAIN_RETURN([self ownerSessionDidChange:notification]);
+  LBAuthSession *auth = LBAuthSession.shared;
+  NSUInteger era = auth.identityEra;
+  NSString *scope = self.ownerScope;
+  if (self.observedAuthEra == era && [(self.observedOwnerScope ?: @"") isEqual:(scope ?: @"")]) return;
+  // The deferred initial observation can run after the first cache load has started.
+  BOOL changed = self.observedAuthEra != 0 || notification != nil;
+  self.observedAuthEra = era;
+  self.observedOwnerScope = scope;
+  self.authenticationRequired = auth.reauthenticationRequired;
+  if (changed) [self reset];
+  [self cacheLoadBoundIdentity];
 }
 - (void)reset {
   LB_MAIN_RETURN([self reset]);
@@ -223,7 +212,7 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   [self.cacheDownloads removeAllObjects]; self.cacheActive = 0;
   for (LBMemosCachedDownload *job in cacheJobs) for (void (^callback)(NSURL *, NSError *) in job.callbacks) dispatch_async(dispatch_get_main_queue(), ^{ callback(nil, LBStale()); });
   [self.diskCache invalidate];
-  self.diskCache = nil; self.cachePrefetching = NO; self.cacheError = nil; self.cacheLoaded = NO; self.cacheBindingLoading = NO; self.cacheBindingAttempted = NO; self.cacheReconciling = NO; [self.cacheCompleted removeAllObjects];
+  self.diskCache = nil; self.initialMemosReconciled = NO; self.cachePrefetching = NO; self.cacheError = nil; self.cacheLoaded = NO; self.cacheBindingLoading = NO; self.cacheBindingAttempted = NO; self.cacheReconciling = NO; [self.cacheCompleted removeAllObjects];
   [self.cacheResources removeAllObjects]; [self.cacheFailures removeAllObjects]; [self.cacheVerifiedStates removeAllObjects];
   [self cacheNotify];
   [self.session invalidateAndCancel]; self.session = nil;
@@ -231,12 +220,12 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   for (LBMemosTransfer *c in pending) { [c.stream close]; if (c.bodyFile) [NSFileManager.defaultManager removeItemAtURL:c.bodyFile error:NULL]; if (c.output) [NSFileManager.defaultManager removeItemAtURL:c.output error:NULL]; dispatch_async(dispatch_get_main_queue(), ^{ c.done(nil, 0, LBStale()); }); }
   for (NSURL *url in self.temporaryFiles) [NSFileManager.defaultManager removeItemAtURL:url error:NULL];
   [self.temporaryFiles removeAllObjects]; [self.ownedResourceIDs removeAllObjects];
-  // Deliberately never delete account-scoped drafts on reset/token changes.
+  // Deliberately never delete account-scoped drafts when a session is reset.
   [NSNotificationCenter.defaultCenter postNotificationName:LBMemosDidChange object:self userInfo:@{@"reset":@YES}];
 }
 - (NSError *)ready {
-  if (!self.configured) return LBErr(1001, @"请配置有效的 HTTPS 根地址和独立 Memos 令牌，并确认钥匙串保存成功。");
-  if (self.authenticationRequired || !self.user) return LBErr(1002, @"请先验证 Memos 身份。"); return nil;
+  if (!self.configured) return LBErr(1001, @"请使用 GitHub 登录站长账号，并确认管理网关已启用说说。");
+  if (self.authenticationRequired || !self.user) return LBErr(1002, @"正在等待说说身份验证，请刷新后重试。"); return nil;
 }
 - (NSError *)beginWrite {
   NSError *e = [self ready]; if (e) return e;
@@ -249,31 +238,63 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   [NSFileManager.defaultManager createFileAtPath:url.path contents:nil attributes:@{NSFilePosixPermissions:@0600}]; LBProtect(url); return url;
 }
 - (NSURLSessionTask *)request:(NSString *)method path:(NSString *)path query:(NSArray<NSURLQueryItem *> *)query json:(id)json bodyFile:(NSURL *)bodyFile contentType:(NSString *)type download:(NSURL *)output mutation:(BOOL)mutation progress:(void (^)(double))progress done:(void (^)(id, NSInteger, NSError *))done {
-  return [self request:method path:path query:query json:json bodyFile:bodyFile contentType:type download:output mutation:mutation progress:progress validator:nil done:done];
+  return [self request:method path:path query:query json:json bodyFile:bodyFile contentType:type download:output mutation:mutation progress:progress
+          expectedType:nil validator:nil prepareTask:nil done:done];
 }
-- (NSURLSessionTask *)request:(NSString *)method path:(NSString *)path query:(NSArray<NSURLQueryItem *> *)query json:(id)json bodyFile:(NSURL *)bodyFile contentType:(NSString *)type download:(NSURL *)output mutation:(BOOL)mutation progress:(void (^)(double))progress validator:(NSString *)etag done:(void (^)(id, NSInteger, NSError *))done {
+- (NSURLSessionTask *)request:(NSString *)method path:(NSString *)path query:(NSArray<NSURLQueryItem *> *)query json:(id)json bodyFile:(NSURL *)bodyFile contentType:(NSString *)type download:(NSURL *)output mutation:(BOOL)mutation progress:(void (^)(double))progress expectedType:(NSString *)expectedType validator:(NSString *)etag prepareTask:(BOOL (^)(NSURLSessionTask *))prepareTask done:(void (^)(id, NSInteger, NSError *))done {
   NSAssert(NSThread.isMainThread, @"Main queue confinement");
-  if (!self.configured) { done(nil, 0, LBErr(1001, @"Memos 连接配置无效。")); return nil; }
-  if (!self.session) {
-    NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    config.HTTPCookieStorage = nil; config.HTTPShouldSetCookies = NO; config.URLCache = nil;
-    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData; config.URLCredentialStorage = nil;
-    config.timeoutIntervalForRequest = 35; config.timeoutIntervalForResource = 180;
-    self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
+  void (^fail)(NSError *) = ^(NSError *error) {
+    if (bodyFile) [NSFileManager.defaultManager removeItemAtURL:bodyFile error:NULL];
+    if (output) [NSFileManager.defaultManager removeItemAtURL:output error:NULL];
+    done(nil, 0, error);
+  };
+  LBAuthSession *auth = LBAuthSession.shared;
+  NSString *origin = LBBase(auth.gatewayOrigin);
+  if (!self.configured || !origin.length || ![path hasPrefix:@"/api/v1/"]) {
+    fail(LBErr(1001, @"请使用 GitHub 登录站长账号，并确认管理网关已启用说说。")); return nil;
   }
-  NSURLComponents *parts = [NSURLComponents componentsWithString:self.baseURL]; parts.path = path; parts.queryItems = query.count ? query : nil;
-  NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:parts.URL]; r.HTTPMethod = method;
-  [r setValue:[@"Bearer " stringByAppendingString:self.token] forHTTPHeaderField:@"Authorization"];
-  [r setValue:@"application/json" forHTTPHeaderField:@"Accept"]; [r setValue:@"no-store" forHTTPHeaderField:@"Cache-Control"];
-  if (json) { r.HTTPBody = [NSJSONSerialization dataWithJSONObject:json options:0 error:NULL]; [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"]; }
-  if (etag.length) [r setValue:etag forHTTPHeaderField:@"If-None-Match"];
-  if (type) [r setValue:type forHTTPHeaderField:@"Content-Type"];
-  if (output) [r setValue:@"*/*" forHTTPHeaderField:@"Accept"];
-  LBMemosTransfer *c = [LBMemosTransfer new]; c.generation = self.generation; c.epoch = self.epoch; c.mutation = mutation;
-  c.bodyFile = bodyFile; c.output = output; c.download = output != nil; c.progress = progress; c.done = done; c.data = [NSMutableData data];
-  if (output) { c.stream = [NSOutputStream outputStreamWithURL:output append:NO]; [c.stream open]; }
-  NSURLSessionTask *task = bodyFile ? [self.session uploadTaskWithRequest:r fromFile:bodyFile] : [self.session dataTaskWithRequest:r];
-  self.transfers[@(task.taskIdentifier)] = c; [task resume]; return task;
+  NSUInteger generation = self.generation, epoch = self.epoch, authEra = auth.identityEra;
+  __block NSURLSessionTask *startedTask = nil;
+  [auth getValidAccessToken:^(NSString *bearer, NSError *error) {
+    if (generation != self.generation || authEra != auth.identityEra || (!mutation && epoch != self.epoch)) { fail(LBStale()); return; }
+    if (!bearer.length || error) {
+      fail(error.code == 401 ? LBErr(401, @"GitHub 登录已失效，请重新登录。") : LBErr(1009, @"登录暂时无法续期，请稍后重试。"));
+      return;
+    }
+    NSURLComponents *parts = [NSURLComponents componentsWithString:origin];
+    parts.path = [@"/v1/memos" stringByAppendingString:path];
+    parts.queryItems = query.count ? query : nil;
+    if (!parts.URL) { fail(LBErr(1001, @"说说网关地址无效。")); return; }
+    if (!self.session) {
+      NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+      config.HTTPCookieStorage = nil; config.HTTPShouldSetCookies = NO; config.URLCache = nil;
+      config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData; config.URLCredentialStorage = nil;
+      config.timeoutIntervalForRequest = 35; config.timeoutIntervalForResource = 180;
+      self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:parts.URL]; request.HTTPMethod = method;
+    [request setValue:[@"Bearer " stringByAppendingString:bearer] forHTTPHeaderField:@"Authorization"];
+    [request setValue:output ? @"*/*" : @"application/json" forHTTPHeaderField:@"Accept"];
+    [request setValue:@"no-store" forHTTPHeaderField:@"Cache-Control"];
+    if (json) {
+      request.HTTPBody = [NSJSONSerialization dataWithJSONObject:json options:0 error:NULL];
+      if (!request.HTTPBody) { fail(LBErr(1011, @"请求内容无效。")); return; }
+      [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    }
+    if (etag.length) [request setValue:etag forHTTPHeaderField:@"If-None-Match"];
+    if (type) [request setValue:type forHTTPHeaderField:@"Content-Type"];
+    NSURLSessionTask *task = bodyFile ? [self.session uploadTaskWithRequest:request fromFile:bodyFile] : [self.session dataTaskWithRequest:request];
+    if (prepareTask && !prepareTask(task)) { [task cancel]; fail(LBStale()); return; }
+    LBMemosTransfer *transfer = [LBMemosTransfer new];
+    transfer.generation = generation; transfer.authEra = authEra; transfer.epoch = epoch; transfer.mutation = mutation;
+    transfer.bodyFile = bodyFile; transfer.output = output; transfer.download = output != nil; transfer.expectedType = expectedType;
+    transfer.progress = progress; transfer.done = done; transfer.data = [NSMutableData data];
+    if (output) { transfer.stream = [NSOutputStream outputStreamWithURL:output append:NO]; [transfer.stream open]; }
+    self.transfers[@(task.taskIdentifier)] = transfer;
+    startedTask = task;
+    [task resume];
+  }];
+  return startedTask;
 }
 - (LBMemosTransfer *)context:(NSURLSession *)session task:(NSURLSessionTask *)task { return session == self.session ? self.transfers[@(task.taskIdentifier)] : nil; }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
@@ -311,7 +332,8 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   LBMemosTransfer *c = [self context:session task:task]; if (!c) return; [self.transfers removeObjectForKey:@(task.taskIdentifier)]; [c.stream close];
   if (c.bodyFile) [NSFileManager.defaultManager removeItemAtURL:c.bodyFile error:NULL];
   NSError *e = c.error;
-  if (c.generation != self.generation || (!c.mutation && c.epoch != self.epoch)) e = LBStale();
+  BOOL current = c.generation == self.generation && c.authEra == LBAuthSession.shared.identityEra;
+  if (!current || (!c.mutation && c.epoch != self.epoch)) e = LBStale();
   else if (!e && error) {
     if (error.code == NSURLErrorCancelled) e = LBErr(1008, c.mutation ? @"操作已取消，远端结果可能未知，请先刷新确认。" : @"操作已取消。");
     else e = LBErr(c.mutation ? 1010 : 1009, c.mutation ? @"UNKNOWN：远端结果未知。请先检查列表或详情，确认是否成功，再决定重试；不会自动重发。" : @"网络请求失败，请稍后重新加载。");
@@ -322,7 +344,7 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   if (!e && (c.status < 200 || c.status >= 300)) {
     NSString *message;
     if (c.mutation && c.status >= 500) message = @"UNKNOWN：服务器错误时写入结果仍可能不确定。请先检查列表或详情，不要直接重发。";
-    else message = c.status == 401 ? @"令牌无效或过期，请重新验证身份。" : c.status == 403 ? @"没有访问权限。" : c.status == 404 ? @"记录不存在。" : @"服务器拒绝请求，请刷新确认状态。";
+    else message = c.status == 401 ? @"管理网关拒绝了本次请求，正在检查 GitHub 登录状态。" : c.status == 403 ? @"没有访问权限。" : c.status == 404 ? @"记录不存在。" : @"服务器拒绝请求，请刷新确认状态。";
     e = LBErr(c.status ?: 1009, message);
   }
   id result;
@@ -331,13 +353,17 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
     else { result = [NSJSONSerialization JSONObjectWithData:c.data options:NSJSONReadingFragmentsAllowed error:NULL]; if (!result) e = LBErr(1006, @"服务器返回的数据格式无效。"); }
   }
   if (e && c.output) [NSFileManager.defaultManager removeItemAtURL:c.output error:NULL];
-  if (c.status == 401 && c.generation == self.generation) { [LBMemosDiskCache revokeBindingForBase:LBBase(self.baseURL) token:self.token]; self.authenticationRequired = YES; self.user = nil; [self reset]; }
-  c.done(result, c.status, e);
+  if (c.status == 401 && current) {
+    NSString *authorization = [task.originalRequest valueForHTTPHeaderField:@"Authorization"];
+    NSString *bearer = [authorization hasPrefix:@"Bearer "] ? [authorization substringFromIndex:7] : nil;
+    [self handleRejectedBearer:bearer];
+  }
+  c.done(result, current ? c.status : 0, e);
 }
 
 - (void)validate:(void (^)(NSDictionary *, NSError *))done {
   LB_MAIN_RETURN([self validate:done]);
-  if (!self.configured) { done(nil, LBErr(1001, @"请先配置 Memos 连接和令牌。")); return; }
+  if (!self.configured) { done(nil, LBErr(1001, @"请使用 GitHub 登录站长账号，并确认管理网关已启用说说。")); return; }
   if (self.busy) { done(nil, LBErr(1003, @"正在写入，请稍后验证。")); return; }
   [self request:@"GET" path:@"/api/v1/user/me" query:nil json:nil bodyFile:nil contentType:nil download:nil mutation:NO progress:nil done:^(id raw, NSInteger status, NSError *e) {
     (void)status;
@@ -346,21 +372,27 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
     // deployment reports HOST+ARCHIVED while permitting that account's API;
     // validate the enum but do not impose a separate client account lockout.
     if (!e && (!LBNumber(u[@"id"], YES) || !LBString(u[@"username"]) || !LBState(u[@"rowStatus"]))) e = LBErr(1006, @"身份数据格式无效。");
+    NSNumber *expectedID = LBAuthSession.shared.memosUserID;
+    if (!e && expectedID && ![u[@"id"] isEqual:expectedID]) {
+      [LBMemosDiskCache revokeOwnerBindingForScope:self.ownerScope];
+      self.authenticationRequired = YES;
+      [self reset];
+      e = LBErr(403, @"远端说说账号与站长绑定不一致，请检查管理网关。");
+    }
     if (e) { done(nil, e); return; }
     NSDictionary *clean = @{@"id":u[@"id"], @"username":u[@"username"], @"nickname":LBString(u[@"nickname"]) ? u[@"nickname"] : @"", @"rowStatus":u[@"rowStatus"], @"role":LBString(u[@"role"]) ? u[@"role"] : @"USER"};
     // /user/me supersedes BOTH a live identity and a read-only cold binding.
     // Clear old-account UI via reset before accepting any new-account rows.
     if ((self.user && ![self.user[@"id"] isEqual:clean[@"id"]]) ||
         (self.diskCache && ![self.diskCache.userID isEqual:clean[@"id"]])) {
-      [LBMemosDiskCache revokeBindingForBase:LBBase(self.baseURL) token:self.token];
+      [LBMemosDiskCache revokeOwnerBindingForScope:self.ownerScope];
       self.authenticationRequired = YES; // suppress old offline binding reload
       [self reset]; done(nil, LBStale()); return; // explicit validate again
     }
     self.authenticationRequired = NO; self.user = clean;
     NSUInteger generation = self.generation;
-    NSString *base = LBBase(self.baseURL), *token = self.token;
-    // Persist only a hash-indexed binding after an authenticated /user/me.
-    [LBMemosDiskCache saveBindingForBase:base token:token userID:clean[@"id"] done:^(NSError *bindingError) {
+    NSString *base = self.baseURL;
+    [LBMemosDiskCache saveOwnerBindingForScope:self.ownerScope userID:clean[@"id"] done:^(NSError *bindingError) {
       if (generation != self.generation) return;
       if (bindingError) { self.cacheError = bindingError; [self cacheNotify]; }
     }];
@@ -412,10 +444,11 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   BOOL complete = !text.length && !tag.length;
   NSArray *baseline = complete ? self.diskCache.snapshots[state] : nil;
   NSString *etag = baseline ? self.diskCache.validators[state] : nil;
-  __block NSURLSessionTask *task;
-  task = [self request:@"GET" path:@"/api/v1/memo" query:query json:nil bodyFile:nil contentType:nil download:nil mutation:NO progress:nil validator:etag done:^(id raw, NSInteger status, NSError *e) {
+  __block __weak NSURLSessionTask *responseTask;
+  [self request:@"GET" path:@"/api/v1/memo" query:query json:nil bodyFile:nil contentType:nil download:nil mutation:NO progress:nil
+          expectedType:nil validator:etag prepareTask:^BOOL(NSURLSessionTask *task) { responseTask = task; return YES; } done:^(id raw, NSInteger status, NSError *e) {
     if (!e && status == 304 && baseline) {
-      if (self.cacheProofEpoch != self.epoch) { [self.cacheVerifiedStates removeAllObjects]; self.cacheProofEpoch = self.epoch; }
+      if (self.cacheProofEpoch != self.epoch) { [self.cacheVerifiedStates removeAllObjects]; self.cacheProofEpoch = self.epoch; self.initialMemosReconciled = NO; }
       self.cacheVerifiedStates[state] = baseline; done(baseline, nil); return;
     }
     if (!e && (![raw isKindOfClass:NSArray.class] || [raw count] > 10000)) e = LBErr(1006, @"完整列表过大或格式异常，未将部分结果当作总数。");
@@ -426,10 +459,10 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
       [rows addObject:memo]; [ids addObject:memo[@"id"]];
     }
     if (!e && !text.length && !tag.length) {
-      if (self.cacheProofEpoch != self.epoch) { [self.cacheVerifiedStates removeAllObjects]; self.cacheProofEpoch = self.epoch; }
+      if (self.cacheProofEpoch != self.epoch) { [self.cacheVerifiedStates removeAllObjects]; self.cacheProofEpoch = self.epoch; self.initialMemosReconciled = NO; }
       self.cacheVerifiedStates[state] = [rows copy];
       LBMemosDiskCache *cache = self.diskCache;
-      NSString *newTag = [(NSHTTPURLResponse *)task.response valueForHTTPHeaderField:@"ETag"];
+      NSString *newTag = [(NSHTTPURLResponse *)responseTask.response valueForHTTPHeaderField:@"ETag"];
       [cache replaceState:state rows:rows validator:newTag done:^(NSError *cacheError) {
         if (cache != self.diskCache) return;
         self.cacheError = cacheError;
@@ -632,7 +665,7 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
 }
 - (NSURLSessionTask *)downloadResource:(NSDictionary *)resource done:(void (^)(NSURL *, NSError *))done {
   if (!NSThread.isMainThread) return LBOnMain(^id{ return [self downloadResource:resource done:done]; });
-  // A previously verified exact credential may READ original bytes offline.
+  // A cache bound to the existing owner session can open original bytes offline.
   // No network/writes are allowed by this branch while user remains nil.
   NSURL *offline = [self cachedResource:resource]; if (offline) { done(offline, nil); return nil; }
   NSError *e = [self ready]; if (e) { done(nil, e); return nil; }
@@ -748,12 +781,11 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   LBOnMain(^id{ NSURL *url = [self draftURL:identifier create:NO]; if (url) [NSFileManager.defaultManager removeItemAtURL:url error:NULL]; return nil; });
 }
 #pragma mark - Verified account local-first cache
-- (void)requireAuthentication {
-  LB_MAIN_RETURN([self requireAuthentication]);
-  if (self.authenticationRequired) return;
-  [LBMemosDiskCache revokeBindingForBase:LBBase(self.baseURL) token:self.token];
-  self.authenticationRequired = YES; self.user = nil;
-  [self reset]; // invalidates cache lifecycle; no automatic revalidation
+- (void)handleRejectedBearer:(NSString *)bearer {
+  LBAuthSession *auth = LBAuthSession.shared;
+  if (!bearer.length || ![auth hasCapability:@"memos.owner"]) return;
+  [auth invalidateAccessTokenIfCurrent:bearer];
+  [auth getValidAccessToken:^(NSString *token, NSError *error) { (void)token; (void)error; }];
 }
 - (void)cacheIndexResources {
   [self.cacheResources removeAllObjects]; [self.cacheCompleted removeAllObjects];
@@ -765,11 +797,11 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
   NSAssert(NSThread.isMainThread, @"Main queue confinement");
   if (self.diskCache || self.cacheBindingLoading || self.cacheBindingAttempted || !self.configured || self.authenticationRequired) return;
   self.cacheBindingLoading = YES; self.cacheBindingAttempted = YES; NSUInteger generation = self.generation;
-  NSString *base = LBBase(self.baseURL), *token = self.token;
-  [LBMemosDiskCache loadBindingForBase:base token:token done:^(NSNumber *uid) {
+  NSString *base = self.baseURL;
+  [LBMemosDiskCache loadOwnerBindingForScope:self.ownerScope done:^(NSNumber *uid) {
     if (generation != self.generation) return;
     self.cacheBindingLoading = NO;
-    if (!uid || self.diskCache || self.authenticationRequired) return;
+    if (![self acceptsCachedUser:uid] || self.diskCache || self.authenticationRequired) return;
     LBMemosDiskCache *cache = [[LBMemosDiskCache alloc] initWithBase:base userID:uid];
     self.diskCache = cache;
     [cache load:^(NSError *error) {
@@ -779,17 +811,21 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
     }];
   }];
 }
+- (BOOL)acceptsCachedUser:(NSNumber *)uid {
+  NSNumber *expected = LBAuthSession.shared.memosUserID;
+  return uid != nil && self.configured && (!expected || [expected isEqual:uid]);
+}
 - (void)offlineState:(NSString *)state done:(void (^)(NSArray *))done {
   NSAssert(NSThread.isMainThread, @"Main queue confinement");
-  if (!LBState(state) || self.authenticationRequired) { done(nil); return; }
+  if (!LBState(state) || !self.configured || self.authenticationRequired) { done(nil); return; }
   if (self.cacheLoaded) { done(self.diskCache.snapshots[state]); return; }
   NSUInteger generation = self.generation;
-  NSString *base = LBBase(self.baseURL);
-  [LBMemosDiskCache loadOfflineBindingForBase:base done:^(NSNumber *uid) {
-    if (!uid || self.generation != generation || self.authenticationRequired) { done(nil); return; }
+  NSString *base = self.baseURL;
+  [LBMemosDiskCache loadOwnerBindingForScope:self.ownerScope done:^(NSNumber *uid) {
+    if (![self acceptsCachedUser:uid] || self.generation != generation || self.authenticationRequired) { done(nil); return; }
     LBMemosDiskCache *reader = [[LBMemosDiskCache alloc] initWithBase:base userID:uid];
     [reader load:^(NSError *e) {
-      if (e || self.generation != generation || self.authenticationRequired) { done(nil); return; }
+      if (e || self.generation != generation || ![self acceptsCachedUser:uid] || self.authenticationRequired) { done(nil); return; }
       if (!self.diskCache) {
         // A read-only offline identity cannot authorize writes. validate: must
         // compare the online account against this binding before setting user.
@@ -801,6 +837,16 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
 }
 - (void)cacheNotify {
   NSAssert(NSThread.isMainThread, @"Main queue confinement");
+  if (self.initialMemosReconciled && !self.cacheError && !self.cacheFailures.count &&
+      !self.cacheDownloads.count && self.cacheCompleted.count == self.cacheResources.count) {
+    self.initialMemosReconciled = NO;
+    LBMemosDiskCache *cache = self.diskCache;
+    [cache markInitialPullComplete:^(NSError *error) {
+      if (cache != self.diskCache) return;
+      if (error) self.cacheError = error;
+      [self cacheNotify];
+    }];
+  }
   [NSNotificationCenter.defaultCenter postNotificationName:LBMemosCacheDidChange object:self userInfo:[self cacheProgress]];
 }
 - (NSArray<NSDictionary *> *)cachedState:(NSString *)state {
@@ -824,6 +870,12 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
     // transfer notification. Sets are reconciled once per full snapshot.
     NSMutableDictionary *progress = [@{@"total":@(self.cacheResources.count), @"completed":@(self.cacheCompleted.count), @"failed":@(self.cacheFailures.count), @"running":@(self.cacheDownloads.count > 0 || self.cacheBindingLoading || (self.diskCache && !self.cacheLoaded) || self.cacheReconciling)} mutableCopy];
     if (self.cacheError) { progress[@"message"] = self.cacheError.localizedDescription; progress[@"error"] = @YES; }
+    BOOL initial = self.configured && self.cacheLoaded && self.diskCache && !self.diskCache.initialPullComplete;
+    progress[@"initialPending"] = @(initial);
+    if (initial && self.diskCache.snapshots[@"NORMAL"] && self.diskCache.snapshots[@"ARCHIVED"]) {
+      progress[@"initialTotal"] = @(self.cacheResources.count + 3);
+      progress[@"initialCompleted"] = @(self.cacheCompleted.count + 2);
+    }
     return progress;
   });
 }
@@ -858,7 +910,7 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
     self.cacheReconciling = NO;
     if (epoch != self.epoch) { self.cacheError = LBStale(); [self cacheNotify]; return; }
     self.cacheError = error;
-    if (!error) [self prefetchAllResources]; else { [self cacheNotify]; [self cachePump]; }
+    if (!error) { self.initialMemosReconciled = !cache.initialPullComplete; [self prefetchAllResources]; } else { [self cacheNotify]; [self cachePump]; }
   }];
   [self cacheNotify];
 }
@@ -904,7 +956,12 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
       if (capacityError || epoch != self.epoch) { [self cacheFinish:job key:key url:nil error:capacityError ?: LBStale()]; return; }
       NSURL *output = [self tempWithName:@"cache-download"];
       // An ID always wins over externalLink: same-origin /api/v1/resource/%@/file.
-      job.task = [self request:@"GET" path:[NSString stringWithFormat:@"/api/v1/resource/%@/file", job.resource[@"id"]] query:nil json:nil bodyFile:nil contentType:nil download:output mutation:NO progress:nil done:^(id raw, NSInteger status, NSError *error) {
+      [self request:@"GET" path:[NSString stringWithFormat:@"/api/v1/resource/%@/file", job.resource[@"id"]] query:nil json:nil bodyFile:nil contentType:nil download:output mutation:NO progress:nil
+          expectedType:job.resource[@"type"] validator:nil prepareTask:^BOOL(NSURLSessionTask *task) {
+        if (cache != self.diskCache || self.cacheDownloads[key] != job || epoch != self.epoch) return NO;
+        job.task = task;
+        return YES;
+      } done:^(id raw, NSInteger status, NSError *error) {
         (void)status;
         if (cache != self.diskCache || self.cacheDownloads[key] != job) {
           if ([raw isKindOfClass:NSURL.class]) { [self.temporaryFiles removeObject:raw]; dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [NSFileManager.defaultManager removeItemAtURL:raw error:NULL]; }); }
@@ -924,7 +981,6 @@ static void LBProtect(NSURL *url) { LBProtectLocalURL(url, NULL); }
           [self cacheFinish:job key:key url:(epoch == self.epoch ? url : nil) error:(epoch == self.epoch ? installError : LBStale())];
         }];
       }];
-      self.transfers[@(job.task.taskIdentifier)].expectedType = job.resource[@"type"];
     }];
   }
 }

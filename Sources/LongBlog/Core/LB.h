@@ -30,13 +30,11 @@ extern NSString *const LBOpenSessionRequest;   // userInfo[@"sessionId"]
 - (NSString *)shortId;
 @end
 
-#pragma mark - API (owner key lives in the Keychain only)
+#pragma mark - API (short-lived owner chat tickets)
 @interface LBAPI : NSObject
 + (instancetype)shared;
-@property (nonatomic, copy) NSString *baseURL;
-@property (nonatomic, copy, nullable) NSString *ownerKey;
+@property (nonatomic, readonly, copy) NSString *baseURL;
 @property (nonatomic, readonly) NSUInteger connectionRevision;
-- (void)noteCredentialChange;
 - (BOOL)configured;
 - (void)fetchSessions:(void (^)(NSArray<LBSession *> *_Nullable s, NSError *_Nullable e))done;
 - (void)fetchArchivedSessions:(nullable NSString *)cursor
@@ -80,6 +78,8 @@ extern NSString *const LBSiteDataDidChange;
 + (void)detach:(NSString *)account;
 + (nullable NSString *)getWithoutPrompt:(NSString *)account;
 + (void)set:(nullable NSString *)value account:(NSString *)account;
+/// Deletes only the pre-OAuth owner accounts and their rotated slots in this app's service.
++ (BOOL)deleteLegacyOwnerCredentialsAllowingPrompt:(BOOL)allowPrompt;
 @end
 
 /// Non-secret preferences.
@@ -87,7 +87,6 @@ extern NSString *const LBSiteDataDidChange;
 + (NSString *)siteURL;            // https://huowenlong.com
 + (void)setSiteURL:(NSString *)v;
 + (NSString *)repo;               // owner/name
-+ (void)setRepo:(NSString *)v;
 + (NSArray<NSString *> *)certHosts;
 + (void)setCertHosts:(NSString *)commaSeparated;
 @end
@@ -101,41 +100,27 @@ extern NSString *const LBSiteDataDidChange;
 
 @interface LBGitHub : NSObject
 + (instancetype)shared;
-+ (void)noteCredentialChange;
-@property (nonatomic, copy, nullable) NSString *token; // Keychain
 - (BOOL)configured;
-/// Frozen repository + Keychain credential for an entire asynchronous operation.
+/// Freeze the repository binding and owner session identity for an asynchronous operation.
 - (instancetype)initWithRepository:(NSString *)repository;
 @property (nonatomic, readonly) NSString *repository;
-- (void)getData:(NSString *)path ref:(NSString *)ref done:(void (^)(NSData *_Nullable data, NSString *_Nullable sha, NSError *_Nullable e))done;
-- (void)getBlobData:(NSString *)sha done:(void (^)(NSData *_Nullable data, NSError *_Nullable e))done;
-/// Immutable main snapshot: head, treeSHA, files (path -> Git tree entry). Truncation is an error.
+- (void)getArticleDataAtPath:(NSString *)path head:(NSString *)head expectedSHA:(nullable NSString *)expectedSHA
+                       done:(void (^)(NSData *_Nullable data, NSString *_Nullable sha, NSError *_Nullable e))done;
+/// Immutable article snapshot for a single reachable commit: head, treeSHA, files.
 - (void)articleSnapshot:(void (^)(NSDictionary *_Nullable snapshot, NSError *_Nullable e))done;
-/// NSData writes / NSNull deletions. Creates blobs, one tree + commit, then non-force ref update.
+/// NSData writes / NSNull deletions through a scoped, non-forcing publish transaction.
 - (void)commitChanges:(NSDictionary<NSString *, id> *)changes snapshot:(NSDictionary *)snapshot message:(NSString *)message
                  done:(void (^)(NSDictionary *_Nullable result, NSError *_Nullable e))done;
-/// prepared runs synchronously on main BEFORE PATCH. Atomically persist pending
-/// {repository,credentialID,base,commit,shas}; return NO to stop without updating the ref.
-/// Pending must survive errors/account changes until a read-only recovery confirms it.
+/// Run before applying the prepared transaction. Return NO if the local checkpoint cannot be persisted.
 - (void)commitChanges:(NSDictionary<NSString *, id> *)changes snapshot:(NSDictionary *)snapshot message:(NSString *)message
              prepared:(BOOL (^_Nullable)(NSDictionary *pending, NSError *_Nullable *_Nullable error))prepared
                  done:(void (^)(NSDictionary *_Nullable result, NSError *_Nullable e))done;
-/// Required before recovering persisted pending. Random Keychain credentialID
-/// binds to the original token era without persisting the token or its hash.
-/// NO means preserve pending and require manual reconciliation, never replay it.
 - (BOOL)matchesPendingIdentity:(NSDictionary *)pending;
-/// Pure GET recovery: {state:applied|unchanged|conflict,head}. Applied includes a
-/// descendant of desired commit. Unchanged is NOT permission to resend a write.
-/// Unknown=-2; identity changed=-999. Never force, rebase or recreate the article.
-- (void)confirmCommit:(NSString *)commit base:(NSString *)base
-                 done:(void (^)(NSDictionary *_Nullable result, NSError *_Nullable e))done;
-- (void)getFile:(NSString *)path ref:(NSString *)ref done:(void (^)(NSString *_Nullable text, NSString *_Nullable sha, NSError *_Nullable e))done;
-- (void)getFile:(NSString *)path done:(void (^)(NSString *_Nullable text, NSString *_Nullable sha, NSError *_Nullable e))done;
-- (void)putFile:(NSString *)path text:(NSString *)text sha:(NSString *)sha message:(NSString *)message
-           done:(void (^)(NSString *_Nullable commitSha, NSError *_Nullable e))done;
-- (void)deleteFile:(NSString *)path sha:(nullable NSString *)sha message:(NSString *)message
-              done:(void (^)(NSError *_Nullable e))done;
-- (void)checkEnvSinceBlob:(nullable NSString *)known done:(void (^)(NSString *_Nullable text, NSString *_Nullable sha, NSError *_Nullable error))done;
+/// Read-only recovery of a previously prepared commit. Never retry the write.
+- (void)confirmPending:(NSDictionary *)pending done:(void (^)(NSDictionary *_Nullable result, NSError *_Nullable e))done;
+- (void)fetchSiteConfig:(void (^)(NSDictionary *_Nullable config, NSError *_Nullable error))done;
+- (void)publishSiteConfigChanges:(NSDictionary *)changes baseHead:(NSString *)baseHead baseBlob:(NSString *)baseBlob message:(NSString *)message
+                            done:(void (^)(NSString *_Nullable commitSha, NSError *_Nullable error))done;
 - (void)headCommit:(void (^)(NSDictionary *_Nullable commit, NSError *_Nullable e))done;
 @end
 
@@ -167,10 +152,11 @@ extern NSString *const LBSiteDataDidChange;
 
 @interface LBSiteData : NSObject
 + (instancetype)shared;
+@property (nonatomic, readonly, nullable) NSDictionary *publicArticleStats; // deployed RSS count and latest publication
 @property (nonatomic, readonly, nullable) NSArray<NSDictionary *> *posts;   // newest first
 @property (nonatomic, readonly, nullable) NSArray<NSDictionary *> *memos;   // newest first
 @property (nonatomic, readonly, nullable) NSDictionary *memosVersion;
-@property (nonatomic, readonly, nullable) NSString *envText, *envSha;
+@property (nonatomic, readonly, nullable) NSString *envText, *envSha, *envHead;
 @property (nonatomic, readonly, nullable) NSDictionary *head;   // sha, message, date, url
 @property (nonatomic, readonly, nullable) NSDictionary *build;  // commit, builtAt
 @property (nonatomic, readonly) NSDictionary<NSString *, id> *certs; // host -> NSDate | NSError
@@ -178,6 +164,7 @@ extern NSString *const LBSiteDataDidChange;
 - (void)resetConnection;
 - (void)refreshAll:(nullable void (^)(void))done;
 - (void)refreshDashboardForUserAction:(BOOL)manual done:(nullable void (^)(void))done;
+- (void)refreshPublicArticles:(nullable void (^)(void))done;
 - (void)refreshPosts:(nullable void (^)(void))done;
 - (void)refreshMemos:(nullable void (^)(void))done;
 - (void)refreshEnv:(nullable void (^)(void))done;

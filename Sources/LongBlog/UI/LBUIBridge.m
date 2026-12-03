@@ -1,6 +1,8 @@
 #import "LBDraftCloud.h"
 #import "LBUIBridge.h"
 #import "LB.h"
+#import "LBAuth.h"
+#import "LBInboxCache.h"
 #import "LBMdStore.h"
 #import "LBPlatform.h"
 #import "LBMemosCache.h"
@@ -16,24 +18,33 @@ static dispatch_queue_t ArticleQueue(void) {
     dispatch_once(&once, ^{ q = dispatch_queue_create("com.longblog.mac.ui.article-io", DISPATCH_QUEUE_SERIAL); });
     return q;
 }
+static BOOL OwnerActive(void) {
+    LBAuthSession *owner = LBAuthSession.shared;
+    return owner.signedIn && !owner.reauthenticationRequired;
+}
+static NSArray<NSString *> *OwnerScope(void) {
+    LBAuthSession *owner = LBAuthSession.shared;
+    return @[owner.gatewayOrigin, owner.siteID ?: @"", owner.subject ?: @"", owner.repositoryID.stringValue ?: @""];
+}
 void LBStartDraftCloud(void) {
-    [LBDraftCloud.shared startWithLocalQueue:ArticleQueue() allowed:^{ return YES; }];
+    [LBDraftCloud.shared startWithLocalQueue:ArticleQueue() allowed:^{ return OwnerActive(); }];
+}
+void LBResetOwnerServices(void) {
+    [LBSync.shared resetBaseline];
+    [LBSiteData.shared resetConnection];
 }
 static dispatch_queue_t KeychainQueue(void) {
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("com.longblog.mac.ui.keychain", DISPATCH_QUEUE_SERIAL); });
     return q;
 }
-static void WarmKeychain(NSArray<NSString *> *accounts, dispatch_block_t ready) {
-    dispatch_async(KeychainQueue(), ^{
-        for (NSString *account in accounts) (void)[LBKeychain get:account];
-        dispatch_async(dispatch_get_main_queue(), ready);
-    });
+static BOOL RequiresOwner(NSString *op) {
+    return [op hasPrefix:@"posts."] || [op hasPrefix:@"inbox."] || [op hasPrefix:@"memos."] ||
+        [op hasPrefix:@"env."] || [op hasPrefix:@"site."];
 }
 NSDictionary *LBUIConnectionSettings(void) {
-    return @{ @"site":LBStore.siteURL ?: @"", @"repo":LBStore.repo ?: @"", @"hosts":[LBStore.certHosts componentsJoinedByString:@", "],
-        @"githubToken":LBGitHub.shared.token ?: @"", @"inboxURL":LBAPI.shared.baseURL ?: @"", @"inboxToken":LBAPI.shared.ownerKey ?: @"",
-        @"memosURL":LBMemosClient.shared.baseURL ?: @"", @"memosToken":LBMemosClient.shared.token ?: @"", @"folder":LBMdStore.shared.folderDisplayName ?: @"Posts",
+    return @{ @"site":LBStore.siteURL ?: @"", @"hosts":[LBStore.certHosts componentsJoinedByString:@", "],
+        @"folder":LBMdStore.shared.folderDisplayName ?: @"Posts",
         @"folderPath":LBMdStore.shared.isCustomFolder ? (LBMdStore.shared.articlesFolderURL.path ?: @"") : @"",
         @"customFolder":LBMdStore.shared.isCustomFolder ? @"1" : @"" };
 }
@@ -45,8 +56,7 @@ static NSArray *Sessions(NSArray<LBSession *> *rows) {
     for (LBSession *s in rows) [result addObject:@{ @"id":s.sessionId, @"title":s.shortId, @"createdAt":@(s.createdAt), @"expiresAt":@(s.expiresAt), @"archived":@(s.archived), @"lastUserSequence":@(s.lastUserSequence), @"unread":@([LBSync.shared isUnread:s]), @"last":s.last ? Message(s.last) : @{} }];
     return result;
 }
-// Persist only the editable public values. The complete remote dotenv (including
-// comments and private keys) stays in memory and is re-read under its blob SHA on save.
+// Persist only the gateway’s public projection and its optimistic-lock revisions.
 static NSDictionary *PublicEnv(NSDictionary *result) {
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
     for (NSString *key in result[@"values"]) if ([key hasPrefix:@"PUBLIC_"]) values[key] = result[@"values"][key];
@@ -62,9 +72,9 @@ static NSDictionary *PublicEnv(NSDictionary *result) {
     NSString *text = [LBEnvFile parse:result[@"text"]].publicSnapshotText;
     if (!text) return nil;
     return @{@"text":text, @"values":values, @"sections":sections, @"repo":result[@"repo"],
-             @"sha":result[@"sha"], @"localProjection":@YES};
+             @"sha":result[@"sha"], @"head":result[@"head"], @"ownerScope":OwnerScope()};
 }
-static NSDictionary *EnvResult(NSString *text, NSString *sha, NSString *repo) {
+static NSDictionary *EnvResult(NSString *text, NSString *sha, NSString *head, NSString *repo) {
     LBEnvFile *f = [LBEnvFile parse:text];
     NSMutableArray *sections = [NSMutableArray array];
     for (NSDictionary *original in f.sections) {
@@ -83,18 +93,13 @@ static NSDictionary *EnvResult(NSString *text, NSString *sha, NSString *repo) {
         }
         s[@"keys"] = keys; [sections addObject:s];
     }
-    return @{@"text":text, @"sha":sha ?: @"", @"repo":repo ?: @"", @"values":f.values, @"sections":sections};
+    return @{@"text":text, @"sha":sha ?: @"", @"head":head ?: @"", @"repo":repo ?: @"", @"values":f.values, @"sections":sections};
 }
 static NSDictionary *DashboardSnapshot(void) {
     LBSiteData *s = LBSiteData.shared; NSMutableDictionary *errors = [NSMutableDictionary dictionary];
     [s.errors enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSError *e, BOOL *stop){ errors[k] = e.localizedDescription; }];
     NSMutableDictionary *certs = [NSMutableDictionary dictionary];
     [s.certs enumerateKeysAndObjectsUsingBlock:^(NSString *k, id value, BOOL *stop){ certs[k] = [value isKindOfClass:NSError.class] ? [value localizedDescription] : value; }];
-    long long latestPostAt = 0; NSString *latestPostTitle = @"";
-    for (NSDictionary *p in s.posts ?: @[]) {
-        long long ts = [p[@"updatedAt"] longLongValue] ?: ([p[@"publishedAt"] longLongValue] ?: [p[@"createdAt"] longLongValue]);
-        if (ts > latestPostAt) { latestPostAt = ts; latestPostTitle = p[@"title"] ?: @""; }
-    }
     long long latestMemoAt = 0;
     for (NSDictionary *m in s.memos ?: @[]) {
         long long ts = ([m[@"displayTs"] longLongValue] ?: [m[@"createdTs"] longLongValue]) * 1000LL;
@@ -102,9 +107,9 @@ static NSDictionary *DashboardSnapshot(void) {
     }
     BOOL deployPending = NO;
     NSString *deployState = [s deployState:nil pending:&deployPending];
-    return @{@"postsCount":s.posts ? @(s.posts.count) : NSNull.null, @"publicMemosCount":s.memos ? @(s.memos.count) : NSNull.null,
+    return @{@"postsCount":s.publicArticleStats[@"count"] ?: NSNull.null, @"publicMemosCount":s.memos ? @(s.memos.count) : NSNull.null,
         @"friendsCount":s.envText ? @([LBEnvFile parse:s.envText].friendIndexes.count) : NSNull.null,
-        @"latestPostAt":@(latestPostAt), @"latestPostTitle":latestPostTitle, @"latestMemoAt":@(latestMemoAt),
+        @"latestPostAt":s.publicArticleStats[@"latest"] ?: @0, @"latestMemoAt":@(latestMemoAt),
         @"head":s.head ?: @{}, @"build":s.build ?: @{}, @"memosVersion":s.memosVersion ?: @{}, @"certs":certs, @"errors":errors,
         @"deployState":deployState, @"deployPending":@(deployPending),
         @"siteURL":LBStore.siteURL ?: @"", @"repo":LBStore.repo ?: @"",
@@ -113,6 +118,19 @@ static NSDictionary *DashboardSnapshot(void) {
 }
 void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSError *)) {
     NSCAssert(NSThread.isMainThread, @"UI requests must start on main");
+    LBAuthSession *auth = LBAuthSession.shared;
+    if (RequiresOwner(op)) {
+        if (!OwnerActive()) { Finish(done,nil,UIError(@"请使用 GitHub 登录 longBlog。")); return; }
+        NSUInteger identityEra = auth.identityEra;
+        void (^reply)(NSDictionary *, NSError *) = [done copy];
+        done = ^(NSDictionary *result, NSError *error) {
+            if (auth.identityEra != identityEra || !OwnerActive()) {
+                reply(nil, UIError(@"登录状态已变化，请重新操作。"));
+                return;
+            }
+            reply(result, error);
+        };
+    }
     LBMdStore *store = LBMdStore.shared;
     NSURL *articleIndex = [[LBApplicationSupportURL() URLByAppendingPathComponent:@"WorkspaceIndex"] URLByAppendingPathComponent:@"articles.plist"];
     if ([op isEqual:@"posts.cached"]) {
@@ -147,7 +165,7 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
                 if (ok) result = @{};
             }
             if ([op isEqual:@"posts.delete"]) {
-                [store deleteArticle:a[@"id"] done:^(NSError *deleteError){
+                [store deleteLocalDraft:a[@"id"] done:^(NSError *deleteError){
                     Finish(done,deleteError ? nil : @{},deleteError);
                 }];
                 return;
@@ -169,18 +187,15 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
         }); return;
     }
     if ([op isEqual:@"posts.check"]) {
-        NSString *repo = LBStore.repo; NSURL *folder = store.articlesFolderURL;
-        dispatch_async(KeychainQueue(), ^{
-            BOOL ready = [LBKeychain getWithoutPrompt:@"github-token"].length && [LBKeychain getWithoutPrompt:@"github-credential-id"].length;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!ready || ![repo isEqual:LBStore.repo] || ![folder isEqual:store.articlesFolderURL]) { Finish(done,@{},nil); return; }
-                NSString *last = store.lastPulledHead; if (!last) { Finish(done,@{},nil); return; }
-                [[[LBGitHub alloc] initWithRepository:repo] headCommit:^(NSDictionary *head, NSError *e){
-                    BOOL changed = !e && head && ![head[@"sha"] isEqual:last] && [folder isEqual:store.articlesFolderURL];
-                    Finish(done,@{@"changed":@(changed)},e);
-                }];
-            });
-        }); return;
+        NSString *repo = LBStore.repo, *last = store.lastPulledHead;
+        NSURL *folder = store.articlesFolderURL;
+        if (!LBGitHub.shared.configured) { Finish(done,@{},nil); return; }
+        if (!last) { Finish(done,@{},nil); return; }
+        if (!last.length) { Finish(done,@{@"changed":@YES},nil); return; }
+        [[[LBGitHub alloc] initWithRepository:repo] headCommit:^(NSDictionary *head, NSError *error){
+            BOOL changed = !error && head && ![head[@"sha"] isEqual:last] && [folder isEqual:store.articlesFolderURL];
+            Finish(done,@{@"changed":@(changed)},error);
+        }]; return;
     }
     if ([op isEqual:@"posts.sync"]) { [store syncFromGitHub:^(NSError *e){ Finish(done, @{}, e); }]; return; }
     if ([op isEqual:@"posts.commit"]) { [store commitStagedArticles:a[@"rows"] message:a[@"message"] done:^(NSError *e){ Finish(done, @{}, e); }]; return; }
@@ -189,51 +204,46 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
     if ([op isEqual:@"site.cached"]) {
         NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"LBDashboardSnapshot"];
         NSMutableDictionary *result = [NSMutableDictionary dictionary];
-        if ([saved[@"siteURL"] isEqual:LBStore.siteURL] && [saved[@"repo"] isEqual:LBStore.repo]) [result addEntriesFromDictionary:saved];
+        if ([saved[@"ownerScope"] isEqual:OwnerScope()] && [saved[@"siteURL"] isEqual:LBStore.siteURL] && [saved[@"repo"] isEqual:LBStore.repo]) [result addEntriesFromDictionary:saved];
         NSDictionary *env = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"LBPublicEnvSnapshot"];
-        if (!result[@"friendsCount"] && [env[@"repo"] isEqual:LBStore.repo] && [env[@"text"] isKindOfClass:NSString.class])
+        if (!result[@"friendsCount"] && [env[@"ownerScope"] isEqual:OwnerScope()] && [env[@"repo"] isEqual:LBStore.repo] && [env[@"text"] isKindOfClass:NSString.class])
             result[@"friendsCount"] = @([LBEnvFile parse:env[@"text"]].friendIndexes.count);
         result[@"repo"] = LBStore.repo; result[@"siteURL"] = LBStore.siteURL;
         Finish(done,result,nil); return;
     }
     if ([op isEqual:@"inbox.pollIfUnlocked"]) {
-        dispatch_async(KeychainQueue(), ^{
-            if ([LBKeychain getWithoutPrompt:@"owner-key"].length) dispatch_async(dispatch_get_main_queue(), ^{
-                if (LBAPI.shared.configured) [LBSync.shared startForegroundPolling];
-            });
-            Finish(done,@{},nil);
-        }); return;
+        if (LBAPI.shared.configured) [LBSync.shared startForegroundPolling];
+        Finish(done,@{},nil); return;
     }
     static NSUInteger dashboardConnection;
     if ([op isEqual:@"site.refresh"]) {
-        NSUInteger connection = dashboardConnection;
+        NSUInteger connection = dashboardConnection, era = auth.identityEra;
         NSString *site = LBStore.siteURL, *repo = LBStore.repo;
-        WarmKeychain(@[@"github-token", @"github-credential-id", @"owner-key", @"memos-token"], ^{
-            [LBSiteData.shared refreshDashboardForUserAction:[a[@"manual"] boolValue] done:^{
-                NSDictionary *result = DashboardSnapshot();
-                if (connection != dashboardConnection || ![repo isEqual:LBStore.repo] || ![site isEqual:LBStore.siteURL]) { Finish(done,nil,nil); return; }
-                NSDictionary *previous = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"LBDashboardSnapshot"];
-                NSMutableDictionary *summary = [previous[@"repo"] isEqual:repo] && [previous[@"siteURL"] isEqual:site] ?
-                    [previous mutableCopy] : [NSMutableDictionary dictionary];
-                for (NSString *key in @[@"siteURL",@"repo",@"publicMemosCount",@"friendsCount",@"latestMemoAt",@"deployState",@"githubConfigured",@"inboxConfigured",@"memosConfigured",@"head",@"build",@"certs",@"deployPending",@"memosVersion"]) {
-                    id value = result[key];
-                    if ([value isKindOfClass:NSDictionary.class] && ![value count]) continue;
-                    if (value && [NSPropertyListSerialization propertyList:value isValidForFormat:NSPropertyListBinaryFormat_v1_0]) summary[key] = value;
-                }
-                summary[@"checkedAt"] = NSDate.date;
-                [NSUserDefaults.standardUserDefaults setObject:summary forKey:@"LBDashboardSnapshot"];
-                Finish(done,result,nil);
-            }];
-        }); return;
+        NSArray *scope = OwnerScope();
+        [LBSiteData.shared refreshDashboardForUserAction:[a[@"manual"] boolValue] done:^{
+            if (era != auth.identityEra || connection != dashboardConnection ||
+                ![repo isEqual:LBStore.repo] || ![site isEqual:LBStore.siteURL]) { Finish(done,nil,nil); return; }
+            NSDictionary *result = DashboardSnapshot();
+            NSDictionary *previous = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"LBDashboardSnapshot"];
+            NSMutableDictionary *summary = [previous[@"ownerScope"] isEqual:scope] && [previous[@"siteURL"] isEqual:site] ?
+                [previous mutableCopy] : [NSMutableDictionary dictionary];
+            for (NSString *key in @[@"siteURL",@"repo",@"publicMemosCount",@"friendsCount",@"latestMemoAt",@"deployState",@"githubConfigured",@"inboxConfigured",@"memosConfigured",@"head",@"build",@"certs",@"deployPending",@"memosVersion"]) {
+                id value = result[key];
+                if ([value isKindOfClass:NSDictionary.class] && ![value count]) continue;
+                if (value && [NSPropertyListSerialization propertyList:value isValidForFormat:NSPropertyListBinaryFormat_v1_0]) summary[key] = value;
+            }
+            summary[@"ownerScope"] = scope;
+            summary[@"checkedAt"] = NSDate.date;
+            [NSUserDefaults.standardUserDefaults setObject:summary forKey:@"LBDashboardSnapshot"];
+            Finish(done,result,nil);
+        }]; return;
     }
     if ([op isEqual:@"inbox.list"]) {
-        WarmKeychain(@[@"owner-key"], ^{
-            if (!LBAPI.shared.configured) { Finish(done,nil,UIError(@"请在连接设置填写留言接口与站长密钥。")); return; }
-            [LBSync.shared refresh:^(BOOL fresh){
-                Finish(done, @{@"rows":Sessions(LBSync.shared.sessions), @"unread":@(LBSync.shared.unreadCount),
-                    @"lastSync":LBSync.shared.lastSync ?: NSNull.null}, LBSync.shared.lastError);
-            }];
-        }); return;
+        if (!LBAPI.shared.configured) { Finish(done,nil,UIError(@"当前账号的留言服务尚未启用。")); return; }
+        [LBSync.shared refresh:^(BOOL fresh){
+            Finish(done, @{@"rows":Sessions(LBSync.shared.sessions), @"unread":@(LBSync.shared.unreadCount),
+                @"lastSync":LBSync.shared.lastSync ?: NSNull.null}, LBSync.shared.lastError);
+        }]; return;
     }
     if ([op isEqual:@"inbox.syncState"]) {
         Finish(done, @{@"rows":Sessions(LBSync.shared.sessions), @"unread":@(LBSync.shared.unreadCount),
@@ -245,22 +255,23 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
         Finish(done, @{}, nil); return;
     }
     if ([op isEqual:@"inbox.polling"]) {
-        WarmKeychain(@[@"owner-key"], ^{
-            BOOL smoke = [NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"];
-            if ([a[@"active"] boolValue] && LBAPI.shared.configured && !smoke) [LBSync.shared startForegroundPolling];
-            else [LBSync.shared stopForegroundPolling];
-            Finish(done, @{@"configured":@(LBAPI.shared.configured)}, nil);
-        }); return;
+        BOOL smoke = [NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"];
+        if ([a[@"active"] boolValue] && LBAPI.shared.configured && !smoke) [LBSync.shared startForegroundPolling];
+        else [LBSync.shared stopForegroundPolling];
+        Finish(done, @{@"configured":@(LBAPI.shared.configured)}, nil); return;
     }
-    if ([op isEqual:@"inbox.archives"]) { WarmKeychain(@[@"owner-key"], ^{ [LBAPI.shared fetchArchivedSessions:a[@"cursor"] done:^(NSArray *rows, NSString *cursor, NSError *e){ Finish(done,@{@"rows":Sessions(rows ?: @[]), @"cursor":cursor ?: @""},e); }]; }); return; }
-    if ([op isEqual:@"inbox.deleteArchive"]) { WarmKeychain(@[@"owner-key"], ^{ [LBAPI.shared deleteArchivedSession:a[@"id"] done:^(NSError *e){ Finish(done, e ? nil : @{}, e); }]; }); return; }
-    if ([op isEqual:@"inbox.messages"]) {
-        void (^completion)(NSArray *, NSInteger, NSError *) = ^(NSArray *rows, NSInteger cursor, NSError *e) {
-            NSMutableArray *messages = [NSMutableArray array]; for (LBMessage *m in rows) [messages addObject:Message(m)];
-            Finish(done, @{@"rows":messages, @"cursor":@(cursor)},e);
+    if ([op isEqual:@"inbox.archives"]) { [LBAPI.shared fetchArchivedSessions:a[@"cursor"] done:^(NSArray *rows, NSString *cursor, NSError *e){ Finish(done,@{@"rows":Sessions(rows ?: @[]), @"cursor":cursor ?: @""},e); }]; return; }
+    if ([op isEqual:@"inbox.deleteArchive"]) { [LBAPI.shared deleteArchivedSession:a[@"id"] done:^(NSError *e){ Finish(done, e ? nil : @{}, e); }]; return; }
+    if ([op isEqual:@"inbox.cachedMessages"] || [op isEqual:@"inbox.messages"]) {
+        LBInboxMessageResult completion = ^(NSArray<LBMessage *> *rows, NSInteger cursor, NSError *error) {
+            NSMutableArray *messages = [NSMutableArray array];
+            for (LBMessage *message in rows) [messages addObject:Message(message)];
+            Finish(done, rows ? @{@"rows":messages, @"cursor":@(cursor)} : nil, error);
         };
-        if ([a[@"archived"] boolValue]) [LBAPI.shared fetchArchivedMessages:a[@"id"] after:[a[@"cursor"] integerValue] done:completion];
-        else [LBAPI.shared fetchMessages:a[@"id"] after:[a[@"cursor"] integerValue] done:completion]; return;
+        BOOL archived = [a[@"archived"] boolValue];
+        if ([op isEqual:@"inbox.cachedMessages"]) [LBInboxCache.shared cachedMessagesForSession:a[@"id"] archived:archived done:completion];
+        else [LBInboxCache.shared refreshMessagesForSession:a[@"id"] archived:archived after:[a[@"cursor"] integerValue] done:completion];
+        return;
     }
     if ([op isEqual:@"inbox.read"]) { [LBSync.shared markRead:a[@"id"] upTo:[a[@"sequence"] integerValue]]; Finish(done,@{@"unread":@(LBSync.shared.unreadCount)},nil); return; }
     if ([op isEqual:@"inbox.contact"]) { [LBAPI.shared fetchSessionContact:a[@"id"] done:^(NSDictionary *contact, NSError *e){ Finish(done,contact ?: @{},e); }]; return; }
@@ -271,23 +282,24 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
         [memos offlineState:a[@"state"] done:^(NSArray *list){ Finish(done,list ? @{@"rows":list} : @{},nil); }]; return;
     }
     if ([op isEqual:@"memos.check"]) {
-        BOOL manual = [a[@"manual"] boolValue];
-        dispatch_async(KeychainQueue(), ^{
-            NSString *token = manual ? [LBKeychain get:@"memos-token"] : [LBKeychain getWithoutPrompt:@"memos-token"];
-            if (!token.length) { Finish(done,nil,UIError(@"点击“验证 / 刷新”以授权同步说说。")); return; }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                void (^sync)(NSDictionary *, NSError *) = ^(NSDictionary *user, NSError *error) {
-                    if (error) { Finish(done,nil,error); return; }
-                    NSString *state = a[@"state"];
-                    [memos allState:state text:@"" tag:@"" done:^(NSArray *list, NSError *e){
-                        Finish(done, list ? @{@"rows":list, @"username":user[@"nickname"] ?: user[@"username"] ?: @""} : nil, e);
-                    }];
+        void (^sync)(NSDictionary *, NSError *) = ^(NSDictionary *user, NSError *error) {
+            if (error) { Finish(done,nil,error); return; }
+            [memos allState:a[@"state"] text:@"" tag:@"" done:^(NSArray *list, NSError *e){
+                dispatch_block_t complete = ^{
+                    Finish(done, list ? @{@"rows":list, @"username":user[@"nickname"] ?: user[@"username"] ?: @""} : nil, e);
                 };
-                if (memos.user && !manual) sync(memos.user, nil); else [memos validate:sync];
-            });
-        }); return;
+                if (e || ![memos.cacheProgress[@"initialPending"] boolValue]) { complete(); return; }
+                BOOL archive = [a[@"state"] isEqual:@"ARCHIVED"];
+                [memos allState:archive ? @"NORMAL" : @"ARCHIVED" text:@"" tag:@"" done:^(NSArray *other, NSError *otherError) {
+                    if (!otherError) [memos reconcileCacheNormal:archive ? other : list archived:archive ? list : other];
+                    complete();
+                }];
+            }];
+        };
+        if (memos.user && ![a[@"manual"] boolValue]) sync(memos.user, nil); else [memos validate:sync];
+        return;
     }
-    if ([op isEqual:@"memos.validate"]) { WarmKeychain(@[@"memos-token"], ^{ [memos validate:^(NSDictionary *user, NSError *e){ Finish(done,user,e); }]; }); return; }
+    if ([op isEqual:@"memos.validate"]) { [memos validate:^(NSDictionary *user, NSError *e){ Finish(done,user,e); }]; return; }
     if ([op isEqual:@"memos.list"]) { [memos listState:a[@"state"] text:a[@"text"] ?: @"" tag:@"" offset:[a[@"offset"] unsignedIntegerValue] done:^(NSArray *rows, BOOL more, NSError *e){ Finish(done,@{@"rows":rows ?: @[], @"more":@(more)},e); }]; return; }
     if ([op isEqual:@"memos.save"]) { [memos saveOriginal:a[@"original"] content:a[@"content"] visibility:a[@"visibility"] resourceIDs:a[@"resourceIDs"] done:^(NSDictionary *row, NSError *e){ Finish(done,row,e); }]; return; }
     if ([op isEqual:@"memos.update"]) { [memos updateMemo:a[@"original"] fields:a[@"fields"] done:^(NSDictionary *row, NSError *e){ Finish(done,row,e); }]; return; }
@@ -307,31 +319,39 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
     if ([op isEqual:@"memos.download"]) { [memos downloadResource:a[@"resource"] done:^(NSURL *url, NSError *e){ Finish(done,url ? @{@"url":url} : nil,e); }]; return; }
     static NSUInteger envRequest;
     if ([op isEqual:@"env.cached"]) {
-        NSDictionary *cached = [NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"] ? nil : [NSUserDefaults.standardUserDefaults dictionaryForKey:@"LBPublicEnvSnapshot"];
-        Finish(done, [cached[@"repo"] isEqual:LBStore.repo] ? cached : @{}, nil); return;
+        NSDictionary *cached = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"LBPublicEnvSnapshot"];
+        Finish(done, [cached[@"ownerScope"] isEqual:OwnerScope()] && [cached[@"repo"] isEqual:LBStore.repo] ? cached : @{}, nil); return;
     }
     if ([op isEqual:@"env.load"]) {
         NSString *repo = LBStore.repo;
-        BOOL silent = [a[@"silent"] boolValue]; NSUInteger revision = ++envRequest;
-        dispatch_async(KeychainQueue(), ^{
-            BOOL ready = silent ? [LBKeychain getWithoutPrompt:@"github-token"].length && [LBKeychain getWithoutPrompt:@"github-credential-id"].length : [LBKeychain get:@"github-token"].length > 0;
-            if (!silent && ready) (void)[LBKeychain get:@"github-credential-id"];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!ready || ![repo isEqual:LBStore.repo]) { Finish(done,nil,UIError(@"请在连接设置中保存可用的 GitHub 令牌，再刷新站点配置。")); return; }
-                LBGitHub *client = [[LBGitHub alloc] initWithRepository:repo];
-                [client checkEnvSinceBlob:a[@"sha"] done:^(NSString *text, NSString *sha, NSError *e){
-                    if (revision != envRequest) { Finish(done,@{@"unchanged":@YES},nil); return; }
-                    if (e || !text) { Finish(done, e ? nil : @{@"unchanged":@YES}, e); return; }
-                    NSDictionary *result = EnvResult(text, sha, repo);
-                    [NSUserDefaults.standardUserDefaults setObject:PublicEnv(result) forKey:@"LBPublicEnvSnapshot"];
-                    Finish(done, result, nil);
-                }];
-            });
-        }); return;
+        NSUInteger revision = ++envRequest, era = auth.identityEra;
+        [LBGitHub.shared fetchSiteConfig:^(NSDictionary *config, NSError *error){
+            if (revision != envRequest || era != auth.identityEra) { Finish(done,@{@"unchanged":@YES},nil); return; }
+            if (error || !config) { Finish(done,nil,error ?: UIError(@"无法读取站点配置。")); return; }
+            NSString *head = config[@"head"], *sha = config[@"base_blob"];
+            if ([head isEqual:a[@"head"]] && [sha isEqual:a[@"sha"]]) { Finish(done,@{@"unchanged":@YES},nil); return; }
+            NSDictionary *result = EnvResult(config[@"public_text"], sha, head, repo);
+            [NSUserDefaults.standardUserDefaults setObject:PublicEnv(result) forKey:@"LBPublicEnvSnapshot"];
+            Finish(done, result, nil);
+        }]; return;
     }
-    if ([op isEqual:@"settings.load"]) {
-        WarmKeychain(@[@"github-token", @"github-credential-id", @"owner-key", @"memos-token", @"ai-api-key"], ^{
-            Finish(done, LBUIConnectionSettings(), nil);
+    if ([op isEqual:@"settings.load"]) { Finish(done,LBUIConnectionSettings(),nil); return; }
+    if ([op isEqual:@"settings.cleanupLegacy"]) {
+        BOOL allowPrompt = [a[@"interactive"] boolValue];
+        dispatch_async(KeychainQueue(), ^{
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            NSString *migration = @"LBUnifiedOwnerCredentialCleanupCompleted";
+            if ([NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"] || [defaults boolForKey:migration]) {
+                Finish(done,@{@"complete":@YES},nil); return;
+            }
+            BOOL complete = [LBKeychain deleteLegacyOwnerCredentialsAllowingPrompt:allowPrompt];
+            [LBMemosDiskCache removeLegacyCredentialBindings];
+            for (NSString *key in @[@"LBAPIBase", @"LBRepo"]) [defaults removeObjectForKey:key];
+            for (NSString *key in @[@"LBDashboardSnapshot", @"LBPublicEnvSnapshot"]) {
+                if (![defaults dictionaryForKey:key][@"ownerScope"]) [defaults removeObjectForKey:key];
+            }
+            if (complete) [defaults setBool:YES forKey:migration];
+            Finish(done,@{@"complete":@(complete)},nil);
         }); return;
     }
     if ([op isEqual:@"ai.key.load"]) {
@@ -351,33 +371,35 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
         }); return;
     }
     if ([op isEqual:@"env.preview"] || [op isEqual:@"env.save"]) {
-        if ([op isEqual:@"env.save"] && [a[@"localProjection"] boolValue]) {
-            if (![a[@"repo"] isEqual:LBStore.repo]) { Finish(done,nil,UIError(@"仓库已切换，请重新载入。")); return; }
-            WarmKeychain(@[@"github-token", @"github-credential-id"], ^{
-                LBGitHub *client = [[LBGitHub alloc] initWithRepository:a[@"repo"]];
-                [client getFile:@".env" done:^(NSString *text, NSString *sha, NSError *e){
-                    if (e || ![sha isEqual:a[@"sha"]]) { Finish(done,nil,e ?: UIError(@"云端配置已变化，请重新载入并核对修改。")); return; }
-                    NSMutableDictionary *args = [a mutableCopy]; args[@"text"] = text; [args removeObjectForKey:@"localProjection"];
-                    LBUIRequest(op,args,done);
-                }];
-            }); return;
-        }
-        LBEnvFile *file = [LBEnvFile parse:a[@"text"]]; NSString *failure = nil;
+        LBEnvFile *file = [LBEnvFile parse:a[@"text"]];
+        NSString *failure = nil;
         NSDictionary *values = a[@"values"];
-        for (NSString *key in values) { if ([[file valueFor:key] isEqual:values[key]]) continue; failure = [file updateValue:values[key] forKey:key]; if (failure) break; }
+        NSMutableDictionary *changes = [NSMutableDictionary dictionary];
+        for (NSString *key in values) {
+            id value = values[key];
+            if (![key hasPrefix:@"PUBLIC_"] || ![value isKindOfClass:NSString.class]) { failure = @"只能修改公开配置字段。"; break; }
+            if ([[file valueFor:key] isEqual:value]) continue;
+            failure = [file updateValue:value forKey:key];
+            if (failure) break;
+            changes[key] = value;
+        }
         if (!failure && file.validate.count) failure = [file.validate componentsJoinedByString:@"\n"];
         if (failure) { Finish(done,nil,UIError(failure)); return; }
-        NSString *edited = file.serialize;
-        if ([op isEqual:@"env.preview"]) { Finish(done,EnvResult(edited,a[@"sha"],a[@"repo"]),nil); return; }
-        if (![a[@"repo"] isEqual:LBStore.repo] || ![a[@"sha"] length]) { Finish(done,nil,UIError(@"仓库已变化或缺少基准 SHA，请重新载入配置。")); return; }
-        LBGitHub *client = [[LBGitHub alloc] initWithRepository:a[@"repo"]];
-        [client putFile:@".env" text:edited sha:a[@"sha"] message:a[@"message"] ?: @"Update site configuration from longBlog macOS" done:^(NSString *sha, NSError *e){
-            if (sha && !e) {
+        NSString *edited = file.publicSnapshotText;
+        if ([op isEqual:@"env.preview"]) { Finish(done,EnvResult(edited,a[@"sha"],a[@"head"],a[@"repo"]),nil); return; }
+        if (![a[@"repo"] isEqual:LBStore.repo] || ![a[@"sha"] length] || ![a[@"head"] length]) {
+            Finish(done,nil,UIError(@"仓库已变化或缺少基准版本，请重新载入配置。")); return;
+        }
+        if (!changes.count) { Finish(done,@{},nil); return; }
+        NSUInteger era = auth.identityEra;
+        [LBGitHub.shared publishSiteConfigChanges:changes baseHead:a[@"head"] baseBlob:a[@"sha"]
+            message:a[@"message"] ?: @"Update site configuration from longBlog macOS" done:^(NSString *sha, NSError *error){
+            if (era == auth.identityEra && sha && !error) {
                 envRequest++;
                 [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LBPublicEnvSnapshot"];
                 [LBSiteData.shared didCommitEnv:edited commit:sha];
             }
-            Finish(done,sha ? @{@"commit":sha, @"text":edited} : nil,e);
+            Finish(done,sha ? @{@"commit":sha, @"text":edited} : nil,error);
         }]; return;
     }
     if ([op isEqual:@"settings.folder"] || [op isEqual:@"settings.resetFolder"]) {
@@ -394,74 +416,23 @@ void LBUIRequest(NSString *op, NSDictionary *a, void (^done)(NSDictionary *, NSE
     }
     if ([op isEqual:@"settings.save"]) {
         NSString *site = [a[@"site"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        NSString *repo = [a[@"repo"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         NSURL *siteURL = [NSURL URLWithString:site];
-        if (site.length && (![siteURL.scheme isEqual:@"https"] || !siteURL.host.length || siteURL.user || siteURL.password || siteURL.query || siteURL.fragment)) { Finish(done,nil,UIError(@"站点 URL 必须是没有内嵌凭据的 HTTPS 地址。")); return; }
-        if (repo.length && [repo rangeOfString:@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" options:NSRegularExpressionSearch].location == NSNotFound) { Finish(done,nil,UIError(@"仓库格式应为 owner/repository。")); return; }
-        for (NSString *key in @[@"inboxURL",@"memosURL"]) {
-            NSString *value = a[key]; NSURL *url = [NSURL URLWithString:value];
-            if (value.length && (![url.scheme isEqual:@"https"] || !url.host.length || url.user || url.password || url.query || url.fragment)) { Finish(done,nil,UIError(@"服务接口必须使用 HTTPS，不含凭据、查询参数或片段。")); return; }
+        if (site.length && (![siteURL.scheme isEqual:@"https"] || !siteURL.host.length || siteURL.user || siteURL.password || siteURL.query || siteURL.fragment)) {
+            Finish(done,nil,UIError(@"站点 URL 必须是没有内嵌凭据的 HTTPS 地址。")); return;
         }
-        NSString *memosRaw = [a[@"memosURL"] ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        NSURLComponents *memosComp = [NSURLComponents componentsWithString:memosRaw];
-        if (!memosRaw.length || ![memosComp.scheme.lowercaseString isEqual:@"https"] || !memosComp.host.length || memosComp.user || memosComp.password || memosComp.query || memosComp.fragment || (memosComp.path.length && ![memosComp.path isEqual:@"/"])) {
-            Finish(done,nil,UIError(@"Memos 根地址必须是不含子路径、凭据或查询参数的 HTTPS 地址。")); return;
-        }
-        for (NSString *key in @[@"githubToken",@"inboxToken",@"memosToken"]) if ([a[key] rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) { Finish(done,nil,UIError(@"令牌不能包含空格或换行。")); return; }
-        for (NSString *item in [a[@"hosts"] componentsSeparatedByString:@","]) {
-            NSString *host = [item stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (host.length && (host.length > 253 || [host rangeOfString:@"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$" options:NSRegularExpressionSearch].location == NSNotFound)) { Finish(done,nil,UIError(@"证书监控只接受逗号分隔的域名。")); return; }
-        }
-        NSString *memosToken = [a[@"memosToken"] ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        NSString *inboxToken = [a[@"inboxToken"] ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        NSString *githubToken = [a[@"githubToken"] ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        NSString *inboxURL = a[@"inboxURL"] ?: @"";
         NSString *hosts = a[@"hosts"] ?: @"";
-        BOOL newInbox = ![inboxURL isEqual:LBAPI.shared.baseURL];
-        BOOL newMemos = ![memosRaw isEqual:memos.baseURL];
-        dispatch_async(KeychainQueue(), ^{
-            NSString *prevOwnerKey = [LBKeychain get:@"owner-key"] ?: @"";
-            NSString *prevGithubToken = [LBKeychain get:@"github-token"] ?: @"";
-            BOOL ownerChanged = ![prevOwnerKey isEqualToString:inboxToken];
-            BOOL githubChanged = ![prevGithubToken isEqualToString:githubToken];
-
-            if (![[LBKeychain get:@"memos-token"] ?: @"" isEqual:memosToken]) [LBMemosDiskCache clearOfflineBinding];
-            [LBKeychain set:memosToken account:@"memos-token"];
-            if (![([LBKeychain get:@"memos-token"] ?: @"") isEqualToString:memosToken]) {
-                Finish(done, nil, UIError(@"Memos 钥匙串保存失败；请检查签名和钥匙串权限。"));
-                return;
+        for (NSString *item in [hosts componentsSeparatedByString:@","]) {
+            NSString *host = [item stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (host.length && (host.length > 253 || [host rangeOfString:@"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$" options:NSRegularExpressionSearch].location == NSNotFound)) {
+                Finish(done,nil,UIError(@"证书监控只接受逗号分隔的域名。")); return;
             }
-            if (githubChanged || ![LBKeychain get:@"github-credential-id"].length) {
-                [LBKeychain set:NSUUID.UUID.UUIDString account:@"github-credential-id"];
-                (void)[LBKeychain get:@"github-credential-id"];
-            }
-            [LBKeychain set:inboxToken account:@"owner-key"];
-            [LBKeychain set:githubToken account:@"github-token"];
-            BOOL inboxSaved = [([LBKeychain get:@"owner-key"] ?: @"") isEqualToString:inboxToken];
-            BOOL githubSaved = [([LBKeychain get:@"github-token"] ?: @"") isEqualToString:githubToken];
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                dashboardConnection++;
-                if (ownerChanged) [LBAPI.shared noteCredentialChange];
-                [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LBDashboardSnapshot"];
-                if (githubChanged || ![repo isEqual:LBStore.repo]) {
-                    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LBPublicEnvSnapshot"];
-                }
-                if (githubChanged) [LBGitHub noteCredentialChange];
-                if (![memos configureBaseURL:memosRaw token:memosToken]) {
-                    Finish(done, nil, UIError(@"Memos 钥匙串保存失败；请检查签名和钥匙串权限。"));
-                    return;
-                }
-                if (!inboxSaved || !githubSaved) {
-                    Finish(done, nil, UIError(@"钥匙串保存失败，部分其他连接可能已保存。请检查钥匙串权限。"));
-                    return;
-                }
-                if (newInbox && !inboxToken.length) [LBKeychain detach:@"owner-key"];
-                if (newMemos && !memosToken.length) [LBKeychain detach:@"memos-token"];
-                LBAPI.shared.baseURL = inboxURL; LBStore.siteURL = site; LBStore.repo = repo; [LBStore setCertHosts:hosts];
-                [LBSync.shared resetBaseline]; [LBSiteData.shared resetConnection]; Finish(done, @{}, nil);
-            });
-        }); return;
+        }
+        dashboardConnection++;
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"LBDashboardSnapshot"];
+        LBStore.siteURL = site;
+        [LBStore setCertHosts:hosts];
+        [LBSiteData.shared resetConnection];
+        Finish(done,@{},nil); return;
     }
     Finish(done,nil,UIError([@"未实现的 UI 操作：" stringByAppendingString:op]));
 }

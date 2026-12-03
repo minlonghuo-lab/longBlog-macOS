@@ -1,4 +1,5 @@
 #import "LB.h"
+#import "LBInboxCache.h"
 #import <UserNotifications/UserNotifications.h>
 // macOS uses Foundation scheduling instead of mobile background task APIs.
 
@@ -54,6 +55,9 @@ static NSString *const kBaseline = @"LBBaselineDone";
   _generation++;
   _inFlight = NO;
   [NSUserDefaults.standardUserDefaults removeObjectForKey:kBaseline];
+  if (_sessions.count) {
+    [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:[_sessions valueForKey:@"sessionId"]];
+  }
   _sessions = @[];
   _lastError = nil;
   _lastSync = nil;
@@ -72,6 +76,15 @@ static NSString *const kBaseline = @"LBBaselineDone";
   if (![LBAPI.shared configured]) { [self finish:NO]; return; }
   _inFlight = YES;
   NSUInteger generation = _generation;
+  LBInboxCache *cache = LBInboxCache.shared;
+  if (!_lastSync && !_sessions.count) {
+    [cache cachedActiveSessions:^(NSArray<LBSession *> *local) {
+      if (!local.count || generation != self->_generation || self->_lastSync || !LBAPI.shared.configured) return;
+      self->_sessions = local;
+      [self updateBadge];
+      [NSNotificationCenter.defaultCenter postNotificationName:LBSyncDidChange object:self];
+    }];
+  }
   [LBAPI.shared fetchSessions:^(NSArray<LBSession *> *list, NSError *e) {
     if (generation != self->_generation) return;
     self->_inFlight = NO;
@@ -79,6 +92,8 @@ static NSString *const kBaseline = @"LBBaselineDone";
     if (e) { [self finish:NO]; return; }
     self->_lastSync = [NSDate date];
     self->_sessions = list;
+    [cache recordActiveSessions:list];
+    [cache warmSessions:list];
     BOOL fresh = [self notifyNewMessages:list];
     // Forget local state for sessions that expired server-side.
     NSSet *alive = [NSSet setWithArray:[list valueForKey:@"sessionId"]];

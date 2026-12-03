@@ -151,11 +151,6 @@ struct InboxWorkspace: View {
                     model.flash("copy", "已复制最新留言")
                 }
             }
-            Button("拷贝会话 ID") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(row.id, forType: .string)
-                model.flash("copy", "已复制会话 ID")
-            }
             if model.archived {
                 Divider()
                 Button("删除归档…", role: .destructive) {
@@ -178,23 +173,9 @@ struct InboxWorkspace: View {
                             StatusBadge(text: "已归档", color: .blogMuted)
                         }
                     }
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(selected.id, forType: .string)
-                        model.flash("copy", "已复制会话 ID")
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(selected.id)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Color.blogMuted)
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(Color.blogMuted)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .pointingHandCursor()
-                    .help("点击复制完整会话 ID")
+                    Text(selected.id)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.blogMuted)
                 }
 
                 Spacer()
@@ -202,9 +183,11 @@ struct InboxWorkspace: View {
                 Button {
                     if model.contact != nil { model.contact = nil } else { model.fetchContact() }
                 } label: {
-                    Label("联系信息", systemImage: "person.text.rectangle")
+                    Image(systemName: "envelope")
                 }
                 .buttonStyle(BlogSecondaryButtonStyle(compact: true))
+                .accessibilityLabel("查看访客邮箱")
+                .help("查看访客邮箱")
                 .disabled(model.busy)
 
                 Button {
@@ -214,7 +197,7 @@ struct InboxWorkspace: View {
                 }
                 .buttonStyle(BlogSecondaryButtonStyle(compact: true))
                 .accessibilityLabel("刷新所选会话消息")
-                .disabled(model.busy)
+                .disabled(model.busy || model.loadingMessages)
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
@@ -233,18 +216,12 @@ struct InboxWorkspace: View {
                         .pointingHandCursor()
                         .accessibilityLabel("关闭联系信息")
                     }
-                    if contact.isEmpty {
-                        Text("访客未填写额外联系信息。")
+                    if let email = contact["email"] as? String, !email.isEmpty {
+                        Text(email).font(.system(size: 12.5)).textSelection(.enabled)
+                    } else {
+                        Text("访客未填写邮箱。")
                             .font(.system(size: 12.5))
                             .foregroundStyle(Color.blogMuted)
-                    } else {
-                        ForEach(contact.keys.sorted(), id: \.self) { key in
-                            HStack(spacing: 8) {
-                                Text("\(key)：").foregroundStyle(Color.blogMuted)
-                                Text(String(describing: contact[key]!)).foregroundStyle(Color.blogText).textSelection(.enabled)
-                            }
-                            .font(.system(size: 12.5))
-                        }
                     }
                 }
                 .padding(.horizontal, 22)
@@ -258,7 +235,7 @@ struct InboxWorkspace: View {
                 ScrollView {
                     LazyVStack(spacing: 14) {
                         if model.messages.isEmpty {
-                            Text(model.busy ? "正在读取对话记录…" : "尚无对话消息。")
+                            Text(model.loadingMessages ? "正在读取对话记录…" : "尚无对话消息。")
                                 .font(.system(size: 13))
                                 .foregroundStyle(Color.blogMuted)
                                 .padding(28)

@@ -7,14 +7,13 @@ extern NSString *const LBMemosDidChange;
 // the public LBSiteData mirror.
 @interface LBMemosClient : NSObject
 + (instancetype)shared;
-@property (nonatomic, copy) NSString *baseURL;
-@property (nonatomic, copy, nullable) NSString *token;
+/// Cache identity of the Memos instance announced by the signed-in gateway.
+@property (nonatomic, copy, readonly) NSString *baseURL;
 @property (nonatomic, readonly, nullable) NSDictionary *user;
 @property (nonatomic, readonly) NSUInteger generation;
 @property (nonatomic, readonly) BOOL busy;
 @property (nonatomic, readonly) BOOL configured;
 @property (nonatomic, readonly) BOOL authenticationRequired;
-- (BOOL)configureBaseURL:(NSString *)base token:(nullable NSString *)token;
 - (void)validate:(void (^)(NSDictionary *_Nullable user, NSError *_Nullable error))done;
 - (void)listState:(NSString *)state text:(NSString *)text tag:(NSString *)tag offset:(NSUInteger)offset
             done:(void (^)(NSArray<NSDictionary *> *_Nullable rows, BOOL more, NSError *_Nullable error))done;
@@ -33,7 +32,7 @@ extern NSString *const LBMemosDidChange;
 // Performs a single DELETE only after verifying the remote row is ARCHIVED.
 // Timeouts are outcome-unknown, never automatically repeated.
 - (void)deleteArchived:(NSDictionary *)memo done:(void (^)(NSError *_Nullable error))done;
-// Upload one file, <=32MiB. Cancellation of the returned task is supported.
+// Upload one file, <=32MiB. Returns nil while waiting for a session refresh.
 - (nullable NSURLSessionTask *)uploadFile:(NSURL *)file filename:(NSString *)filename type:(NSString *)type
     progress:(nullable void (^)(double fraction))progress done:(void (^)(NSDictionary *_Nullable resource, NSError *_Nullable error))done;
 - (void)deleteResource:(NSNumber *)identifier done:(void (^)(NSError *_Nullable error))done;

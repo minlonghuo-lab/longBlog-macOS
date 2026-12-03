@@ -18,6 +18,7 @@ static NSUInteger fixtureSecretReads;
 static BOOL fixtureKeychainUnlocked;
 static NSMutableDictionary<NSString *, NSData *> *fixtureItems;
 static NSString *fixtureAccount;
+static NSString *fixtureLockedDeletion;
 static void CheckQuietMode(void) {
   Boolean allowed = true;
 #pragma clang diagnostic push
@@ -35,14 +36,24 @@ OSStatus SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
 }
 OSStatus SecItemDelete(CFDictionaryRef attributes) {
   NSString *account = ((__bridge NSDictionary *)attributes)[(__bridge id)kSecAttrAccount];
-  CHECK(fixtureItems[account] != nil);
   CheckQuietMode();
+  if ([account isEqual:fixtureLockedDeletion]) return errSecInteractionNotAllowed;
+  if (!fixtureItems[account]) return errSecItemNotFound;
   [fixtureItems removeObjectForKey:account];
   return errSecSuccess;
 }
 OSStatus SecItemCopyMatching(CFDictionaryRef attributes, CFTypeRef *result) {
   NSDictionary *query = (__bridge NSDictionary *)attributes;
   NSString *account = query[(__bridge id)kSecAttrAccount];
+  if (!account) {
+    CheckQuietMode();
+    CHECK([query[(__bridge id)kSecReturnAttributes] boolValue] && !query[(__bridge id)kSecReturnData]);
+    NSMutableArray *metadata = [NSMutableArray array];
+    for (NSString *slot in fixtureItems) [metadata addObject:@{(__bridge id)kSecAttrAccount:slot}];
+    *result = CFBridgingRetain(metadata);
+    return errSecSuccess;
+  }
+  if ([account isEqual:@"unified-auth-session-v1"]) return errSecItemNotFound;
   CHECK([account isEqual:@"offline-fixture-token"] || [account hasPrefix:fixtureAccount ?: @"offline-fixture-token"]);
   fixtureSecretReads++;
   LAContext *context = query[(__bridge id)kSecUseAuthenticationContext];
@@ -84,22 +95,174 @@ static void QuietCredentialFixtures(void) {
   } @finally {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
   }
+  NSData *dummy = [@"test only" dataUsingEncoding:NSUTF8StringEncoding];
+  NSString *rotated = [@"github-token." stringByAppendingString:NSUUID.UUID.UUIDString];
+  NSString *unrelated = @"github-token.fixture-preserve";
+  fixtureItems = [@{@"owner-key":dummy, @"memos-token":dummy, @"github-credential-id":dummy,
+    rotated:dummy, unrelated:dummy, @"ai-api-key":dummy, @"unified-auth-session-v1":dummy} mutableCopy];
+  NSUInteger reads = fixtureSecretReads;
+  fixtureLockedDeletion = rotated;
+  CHECK(![LBKeychain deleteLegacyOwnerCredentialsAllowingPrompt:NO]);
+  CHECK(fixtureItems.count == 4 && fixtureItems[rotated]);
+  fixtureLockedDeletion = nil;
+  CHECK([LBKeychain deleteLegacyOwnerCredentialsAllowingPrompt:NO]);
+  CHECK(fixtureItems.count == 3 && fixtureItems[unrelated] && fixtureItems[@"ai-api-key"] && fixtureItems[@"unified-auth-session-v1"]);
+  CHECK(fixtureSecretReads == reads);
+  [fixtureItems removeAllObjects];
 }
 
-@interface OfflineGit : LBGitHub
-@property NSUInteger blobReads;
+// Use a fake gateway at the app transport boundary. No DNS, GitHub or keychain IO.
+static NSString *const FixtureHead = @"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static NSString *const FixtureCommit = @"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+static NSString *const FixtureBlob = @"ce013625030ba8dba906f756967f9e9ca394464a";
+static NSString *const FixturePublish = @"pub_aaaaaaaaaaaaaaaaaaaaaaaa";
+static NSString *const FixturePath = @"content/posts/fixture.md";
+
+@interface OfflineOwnerGateway : NSObject
+@property BOOL prepared, applySawCheckpoint;
+@property NSUInteger applies, verifies, firstFileReads, secondFileReads;
+@property BOOL failSecondFile;
 @end
-@implementation OfflineGit
-- (NSString *)frozenRepository { return @"example/blog"; }
-- (void)headCommit:(void (^)(NSDictionary *, NSError *))done { done(@{@"treeSHA":@"tree"}, nil); }
-- (void)request:(NSString *)method suffix:(NSString *)suffix body:(NSDictionary *)body done:(void (^)(NSDictionary *, NSError *))done {
-  CHECK([method isEqual:@"GET"] && [suffix isEqual:@"/git/trees/tree"]);
-  done(@{@"tree":@[@{@"path":@".env", @"sha":[@"a" stringByPaddingToLength:40 withString:@"a" startingAtIndex:0], @"type":@"blob", @"mode":@"100644"}]},nil);
+@implementation OfflineOwnerGateway
+- (BOOL)hasCapability:(NSString *)capability { return [capability isEqual:@"github.publish"]; }
+- (NSString *)repository { return @"fixture/blog"; }
+- (NSUInteger)identityEra { return 1; }
+- (NSString *)publishIdentityID { return @"fixture-unified-owner"; }
+- (NSString *)terminalAPIBase { return nil; }
+- (NSString *)siteID { return @"fixture-site"; }
+- (NSString *)subject { return @"fixture-subject"; }
+- (NSString *)gatewayOrigin { return @"https://fixture.invalid"; }
+- (void)performGatewayJSON:(NSString *)method path:(NSString *)path query:(NSDictionary *)query body:(NSDictionary *)body
+                idempotent:(BOOL)idempotent completion:(void (^)(NSDictionary *, NSInteger, NSError *))done {
+  CHECK(idempotent && !query);
+  if ([path isEqual:@"/v1/articles/snapshot"]) {
+    done(@{@"head":FixtureHead, @"treeSHA":FixtureHead, @"files":@{
+      @"content/posts/first.md":@{@"sha":FixtureBlob, @"mode":@"100644"},
+      @"content/posts/second.md":@{@"sha":@"cc628ccd10742baea8241c5924df992b5c019f71", @"mode":@"100644"},
+    }}, 200, nil);
+  } else if ([path isEqual:@"/v1/site/config"]) {
+    CHECK([method isEqual:@"GET"]);
+    done(@{@"head":FixtureHead, @"base_blob":FixtureBlob, @"public_text":@"PUBLIC_SITE_TITLE=test", @"private":@"must not return"}, 200, nil);
+  } else if ([path isEqual:@"/v1/publishes"]) {
+    CHECK([method isEqual:@"POST"] && [body[@"kind"] isEqual:@"articles"] && [body[@"base_head"] isEqual:FixtureHead]);
+    CHECK([body[@"items"] count] == 1 && [body[@"items"][0][@"path"] isEqual:FixturePath]);
+    done(@{@"publish_id":FixturePublish, @"pending_items":@[@{@"item_id":@"item_0", @"path":FixturePath}]}, 200, nil);
+  } else if ([path isEqual:[NSString stringWithFormat:@"/v1/publishes/%@/prepare", FixturePublish]]) {
+    CHECK([method isEqual:@"POST"]);
+    done(@{@"target_commit":FixtureCommit, @"shas":@{FixturePath:FixtureBlob}}, 200, nil);
+  } else if ([path isEqual:[NSString stringWithFormat:@"/v1/publishes/%@", FixturePublish]]) {
+    CHECK([method isEqual:@"GET"] && self.applies == 1);
+    self.verifies++;
+    done(@{@"status":@"applied", @"target_commit":FixtureCommit, @"base_head":FixtureHead, @"head":FixtureCommit}, 200, nil);
+  } else {
+    CHECK([path isEqual:@"/v1/publishes/verify-legacy"] && [method isEqual:@"POST"]);
+    CHECK([body[@"repository"] isEqual:self.repository] && [body[@"base_head"] isEqual:FixtureHead] && [body[@"target_commit"] isEqual:FixtureCommit]);
+    self.verifies++;
+    done(@{@"state":@"applied", @"head":FixtureCommit}, 200, nil);
+  }
 }
-- (void)getBlobData:(NSString *)sha done:(void (^)(NSData *, NSError *))done {
-  self.blobReads++; done([@"PUBLIC_SITE_TITLE=test" dataUsingEncoding:NSUTF8StringEncoding], nil);
+- (void)performGatewayRaw:(NSString *)method path:(NSString *)path query:(NSDictionary *)query body:(NSData *)body
+             contentType:(NSString *)contentType idempotent:(BOOL)idempotent timeout:(NSTimeInterval)timeout
+              completion:(void (^)(NSData *, NSHTTPURLResponse *, NSError *))done {
+  if ([method isEqual:@"GET"] && [path isEqual:@"/v1/articles/file"]) {
+    CHECK([query[@"head"] isEqual:FixtureHead]);
+    BOOL first = [query[@"path"] isEqual:@"content/posts/first.md"];
+    if (first) self.firstFileReads++; else self.secondFileReads++;
+    if (!first && self.failSecondFile) {
+      done(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNetworkConnectionLost userInfo:nil]);
+    } else done([(first ? @"hello\n" : @"world\n") dataUsingEncoding:NSUTF8StringEncoding], nil, nil);
+    return;
+  }
+  if ([method isEqual:@"PUT"]) {
+    CHECK(idempotent && [path isEqual:[NSString stringWithFormat:@"/v1/publishes/%@/files/item_0", FixturePublish]]);
+    CHECK([body isEqual:[@"hello\n" dataUsingEncoding:NSUTF8StringEncoding]] && [contentType isEqual:@"application/octet-stream"]);
+    NSData *reply = [NSJSONSerialization dataWithJSONObject:@{@"blob_sha":FixtureBlob} options:0 error:nil];
+    done(reply, nil, nil);
+    return;
+  }
+  CHECK([method isEqual:@"POST"] && !idempotent && [path isEqual:[NSString stringWithFormat:@"/v1/publishes/%@/apply", FixturePublish]]);
+  self.applies++;
+  self.applySawCheckpoint = self.prepared;
+  done(nil, nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNetworkConnectionLost userInfo:nil]);
 }
 @end
+
+static void GatewayTransportFixtures(void) {
+  OfflineOwnerGateway *fake = [OfflineOwnerGateway new];
+  Method shared = class_getClassMethod(LBAuthSession.class, @selector(shared));
+  IMP stub = imp_implementationWithBlock(^id(id type){ return fake; });
+  IMP original = method_setImplementation(shared, stub);
+  @try {
+    LBGitHub *git = [[LBGitHub alloc] initWithRepository:fake.repository];
+    CHECK(git.configured && !LBAPI.shared.configured);
+    [git fetchSiteConfig:^(NSDictionary *config, NSError *e){
+      CHECK(!e && [config[@"head"] isEqual:FixtureHead] && [config[@"base_blob"] isEqual:FixtureBlob]);
+      CHECK([config[@"public_text"] isEqual:@"PUBLIC_SITE_TITLE=test"] && config.count == 3);
+    }];
+    [git commitChanges:@{FixturePath:[@"hello\n" dataUsingEncoding:NSUTF8StringEncoding]}
+              snapshot:@{@"head":FixtureHead,@"treeSHA":FixtureHead,@"files":@{}} message:@"fixture"
+              prepared:^BOOL(NSDictionary *checkpoint, NSError **error){
+      CHECK([checkpoint[@"publishID"] isEqual:FixturePublish] && [checkpoint[@"commit"] isEqual:FixtureCommit]);
+      fake.prepared = YES;
+      return YES;
+    } done:^(NSDictionary *result, NSError *e){ CHECK(!e && [result[@"commit"] isEqual:FixtureCommit] && fake.applySawCheckpoint); }];
+    CHECK(fake.applies == 1 && fake.verifies == 1);
+    NSDictionary *legacy = @{@"commit":FixtureCommit, @"base":FixtureHead, @"repository":fake.repository, @"credentialID":NSUUID.UUID.UUIDString};
+    [git confirmPending:legacy done:^(NSDictionary *result, NSError *e){ CHECK(!e && [result[@"state"] isEqual:@"applied"]); }];
+    CHECK(fake.applies == 1 && fake.verifies == 2);
+  } @finally {
+    method_setImplementation(shared, original);
+    imp_removeBlock(stub);
+  }
+}
+
+@interface InitialPullStore : LBMdStore
+@property (strong) NSURL *fixtureFolder;
+@end
+@implementation InitialPullStore
+- (NSURL *)articlesFolderURL { return self.fixtureFolder; }
+@end
+
+static void InitialPullFixtures(NSURL *temporary) {
+  NSURL *root = [temporary URLByAppendingPathComponent:@"FirstPull" isDirectory:YES];
+  CHECK([NSFileManager.defaultManager createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:nil]);
+  OfflineOwnerGateway *fake = [OfflineOwnerGateway new];
+  fake.failSecondFile = YES;
+  Method shared = class_getClassMethod(LBAuthSession.class, @selector(shared));
+  IMP stub = imp_implementationWithBlock(^id(id type){ return fake; });
+  IMP original = method_setImplementation(shared, stub);
+  @try {
+    InitialPullStore *(^makeStore)(void) = ^{
+      InitialPullStore *store = [InitialPullStore new]; store.fixtureFolder = root; return store;
+    };
+    void (^sync)(InitialPullStore *, BOOL) = ^(InitialPullStore *store, BOOL expectError) {
+      __block BOOL complete = NO;
+      [store syncFromGitHub:^(NSError *error) { CHECK((error != nil) == expectError); complete = YES; }];
+      NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:4];
+      while (!complete && [limit timeIntervalSinceNow] > 0)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+      CHECK(complete);
+    };
+    InitialPullStore *first = makeStore();
+    sync(first, YES);
+    CHECK(fake.firstFileReads == 1 && fake.secondFileReads == 1);
+    CHECK([first.articleOperationProgress[@"paused"] boolValue] &&
+          [first.articleOperationProgress[@"completed"] integerValue] == 1 &&
+          [first.articleOperationProgress[@"total"] integerValue] == 3);
+    CHECK(first.listArticles.count == 0);
+    fake.failSecondFile = NO;
+    InitialPullStore *restored = makeStore();
+    sync(restored, NO);
+    CHECK(fake.firstFileReads == 1 && fake.secondFileReads == 2); // Reused the committed blob after recreating the store.
+    CHECK(restored.listArticles.count == 2);
+    CHECK(!restored.articleOperationProgress);
+    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root.path error:nil])
+      CHECK(![name hasPrefix:@".longblog-first-pull-"]);
+  } @finally {
+    method_setImplementation(shared, original);
+    imp_removeBlock(stub);
+  }
+}
 
 @interface OfflineMemos : LBMemosClient
 @property (copy) NSArray *responseRows;
@@ -108,10 +271,12 @@ static void QuietCredentialFixtures(void) {
 @end
 @implementation OfflineMemos
 - (NSError *)ready { return nil; }
+- (BOOL)configured { return NO; }
 - (NSDictionary *)user { return @{@"id":@42}; }
 - (NSURLSessionTask *)request:(NSString *)method path:(NSString *)path query:(NSArray *)query json:(id)json
                     bodyFile:(NSURL *)file contentType:(NSString *)type download:(NSURL *)url mutation:(BOOL)mutation
-                    progress:(void (^)(double))progress validator:(NSString *)validator done:(void (^)(id,NSInteger,NSError *))done {
+                    progress:(void (^)(double))progress expectedType:(NSString *)expectedType validator:(NSString *)validator
+                 prepareTask:(BOOL (^)(NSURLSessionTask *))prepareTask done:(void (^)(id,NSInteger,NSError *))done {
   CHECK([method isEqual:@"GET"] && [path isEqual:@"/api/v1/memo"] && !mutation);
   self.receivedValidator = validator; done(self.responseRows, self.responseStatus, nil); return nil;
 }
@@ -142,6 +307,9 @@ static void MemoCacheFixtures(NSURL *temporary) {
   waitForIO(^(void (^done)(NSError *)){ [cold load:done]; });
   CHECK([cold.snapshots[@"NORMAL"] isEqual:before] && [cold.validators[@"NORMAL"] isEqual:@"v1"]);
   OfflineMemos *client = [OfflineMemos new]; [client setValue:cold forKey:@"diskCache"];
+  [client setValue:@YES forKey:@"cacheLoaded"];
+  [client offlineState:@"NORMAL" done:^(NSArray *rows){ CHECK(!rows); }];
+  CHECK(![client cachedState:@"NORMAL"] && [cold.snapshots[@"NORMAL"] isEqual:before]);
   client.responseStatus = 304;
   [client allState:@"NORMAL" text:@"" tag:@"" done:^(NSArray *rows, NSError *e){ CHECK(!e && [rows isEqual:before]); }];
   CHECK([client.receivedValidator isEqual:@"v1"]);
@@ -154,13 +322,14 @@ static void MemoCacheFixtures(NSURL *temporary) {
   LBMemosDiskCache *empty = makeCache();
   waitForIO(^(void (^done)(NSError *)){ [empty load:done]; });
   CHECK([empty.snapshots[@"NORMAL"] isEqual:@[]] && !empty.snapshots[@"ARCHIVED"]);
+  CHECK(!empty.initialPullComplete);
+  waitForIO(^(void (^done)(NSError *)){ [empty markInitialPullComplete:done]; });
+  LBMemosDiskCache *reopened = makeCache();
+  waitForIO(^(void (^done)(NSError *)){ [reopened load:done]; });
+  CHECK(reopened.initialPullComplete && [reopened.snapshots[@"NORMAL"] isEqual:@[]]);
 }
 
 static void EnvFixtures(void) {
-  OfflineGit *git = [OfflineGit new]; __block NSString *blob;
-  [git checkEnvSinceBlob:nil done:^(NSString *text, NSString *sha, NSError *e){ CHECK(!e && text.length); blob = sha; }];
-  [git checkEnvSinceBlob:blob done:^(NSString *text, NSString *sha, NSError *e){ CHECK(!e && !text && [sha isEqual:blob]); }];
-  CHECK(git.blobReads == 1);
   NSString *publicText = [LBEnvFile parse:@"PRIVATE_KEY=secret-one\n# secret-two\nPUBLIC_SITE_TITLE='site # title' # secret-three"].publicSnapshotText;
   CHECK(![publicText containsString:@"secret"] && ![publicText containsString:@"PRIVATE_KEY"]);
   CHECK([[[LBEnvFile parse:publicText] valueFor:@"PUBLIC_SITE_TITLE"] isEqual:@"site # title"]);
@@ -277,7 +446,7 @@ static void DashboardFixture(void) {
   Method cert = class_getClassMethod(LBHTTP.class, @selector(certificateExpiry:done:));
   Method configured = class_getInstanceMethod(LBGitHub.class, @selector(configured));
   Method head = class_getInstanceMethod(LBGitHub.class, @selector(headCommit:));
-  Method env = class_getInstanceMethod(LBGitHub.class, @selector(checkEnvSinceBlob:done:));
+  Method env = class_getInstanceMethod(LBGitHub.class, @selector(fetchSiteConfig:));
   Method hosts = class_getClassMethod(LBStore.class, @selector(certHosts));
   IMP jsonStub = imp_implementationWithBlock(^(id obj, NSString *method, NSURL *url, NSDictionary *headers, NSDictionary *body, void (^done)(id,NSInteger,NSError *)){
     NSDictionary *fixtures = @{@"snapshot.json":@{@"memos":@[@{@"content":@"fixture"}]},
@@ -288,7 +457,7 @@ static void DashboardFixture(void) {
   IMP certStub = imp_implementationWithBlock(^(id obj, NSString *host, void (^done)(NSDate *,NSError *)){ done([NSDate dateWithTimeIntervalSinceNow:864000],nil); });
   IMP configuredStub = imp_implementationWithBlock(^BOOL(id obj){ return YES; });
   IMP headStub = imp_implementationWithBlock(^(id obj, void (^done)(NSDictionary *,NSError *)){ done(@{@"sha":@"fixture"},nil); });
-  IMP envStub = imp_implementationWithBlock(^(id obj, NSString *known, void (^done)(NSString *,NSString *,NSError *)){ done(@"PUBLIC_FRIEND_1_NAME=Example", @"fixture", nil); });
+  IMP envStub = imp_implementationWithBlock(^(id obj, void (^done)(NSDictionary *,NSError *)){ done(@{@"public_text":@"PUBLIC_FRIEND_1_NAME=Example", @"base_blob":@"fixture", @"head":@"fixture"}, nil); });
   IMP hostsStub = imp_implementationWithBlock(^NSArray *(id obj){ return @[@"fixture.invalid"]; });
   Method methods[] = {json,cert,configured,head,env,hosts};
   IMP stubs[] = {jsonStub,certStub,configuredStub,headStub,envStub,hostsStub};
@@ -517,8 +686,9 @@ int main(void) {
     NSURL *temporary = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:[@"longblog-core-fixtures-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
     int status = 0;
     @try {
-      QuietCredentialFixtures(); DashboardFixture(); EnvFixtures(); FrontmatterFixtures(); PureBoundaryFixtures();
+      QuietCredentialFixtures(); DashboardFixture(); GatewayTransportFixtures(); EnvFixtures(); FrontmatterFixtures(); PureBoundaryFixtures();
       WorkspaceFixtures([temporary URLByAppendingPathComponent:@"Posts" isDirectory:YES]);
+      InitialPullFixtures(temporary);
       MemoCacheFixtures(temporary);
       DraftCloudFixtures([temporary URLByAppendingPathComponent:@"iCloud-Posts" isDirectory:YES]);
       DraftFolderFixtures(temporary);
